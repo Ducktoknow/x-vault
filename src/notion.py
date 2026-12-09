@@ -339,8 +339,25 @@ class NotionPublisher:
             blocks.append(paragraph('视频解析直链（可能过期，失效后请使用原文重新解析）', url))
         if any(kind == 'image' for kind, _ in article['blocks']):
             blocks.append(paragraph('图片引用平台原图，可能受防盗链或链接有效期限制；请保留原文。'))
+        layout_block = None
+        if article.get('original_html'):
+            try:
+                with tempfile.TemporaryDirectory(prefix='wechat-layout-') as directory:
+                    snapshot = Path(directory) / 'wechat-article.html'
+                    snapshot.write_text(article['original_html'], encoding='utf-8')
+                    upload_id = self.upload(snapshot)
+                if not upload_id:
+                    raise ValueError('upload limit')
+                layout_block = {'object': 'block', 'type': 'toggle', 'toggle': {
+                    'rich_text': [rt('查看原文排版（保留字体、颜色和段落样式）')],
+                    'children': [{'object': 'block', 'type': 'embed', 'embed': {
+                        'type': 'file_upload', 'file_upload': {'id': upload_id}}}]}}
+            except Exception:
+                warnings.append('原文排版副本未上传；下方仍保留可编辑正文，请通过原文链接查看原始排版')
         for kind, value in article['blocks']:
-            if kind == 'image':
+            if kind == 'rich':
+                blocks.append(value)
+            elif kind == 'image':
                 blocks.append({'object': 'block', 'type': 'image', 'image': {
                     'type': 'external', 'external': {'url': value}}})
             else:
@@ -359,4 +376,9 @@ class NotionPublisher:
             self.append(page_id, blocks)
         except Exception:
             return page_url, ['页面已创建，但正文未完整写入，请打开页面检查后再重试']
+        if layout_block:
+            try:
+                self.append(page_id, [layout_block])
+            except Exception:
+                warnings.append('正文已保存，但原文排版副本未能附加，请通过原文链接查看原始排版')
         return page_url, warnings

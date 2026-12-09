@@ -52,7 +52,12 @@ def test_url_restrictions(url):
 def test_wechat_preserves_paragraph_image_order():
     result = social.parse_page('公众号', WECHAT, HTML)
     assert result['title'] == '测试文章' and result['author'] == '作者甲'
-    assert result['blocks'] == [('text', '第一段加粗'), ('image', PIC), ('text', '第二段')]
+    assert [k for k, v in result['blocks']] == ['rich', 'image', 'rich']
+    runs = result['blocks'][0][1]['paragraph']['rich_text']
+    assert ''.join(r['text']['content'] for r in runs) == '第一段加粗'
+    assert runs[1]['annotations']['bold'] is True
+    assert result['blocks'][1] == ('image', PIC)
+    assert result['blocks'][2][1]['paragraph']['rich_text'][0]['text']['content'] == '第二段'
 
 
 def test_xhs_reads_only_target_note_and_image_order():
@@ -117,6 +122,7 @@ def test_publisher_order_long_text_and_partial_write(monkeypatch):
     pub = NotionPublisher('fake', 'parent')
     metadata = []
     monkeypatch.setattr(pub, 'create_collection_page', lambda *a, **kw: (metadata.append((a, kw)) or ('id', 'https://notion.so/page')))
+    monkeypatch.setattr(pub, 'upload', lambda path: 'html-upload')
     blocks = []
     monkeypatch.setattr(pub, 'append', lambda _, b: blocks.extend(b))
     url, warnings = pub.publish_social(article)
@@ -124,9 +130,9 @@ def test_publisher_order_long_text_and_partial_write(monkeypatch):
     assert metadata[0][0][2:4] == ('公众号', '文章')
     assert metadata[0][1] == {'author': '作者甲'}
     image_index = next(i for i, b in enumerate(blocks) if b['type'] == 'image')
-    assert blocks[image_index-1]['paragraph']['rich_text'][0]['text']['content'] == '第一段加粗'
+    assert ''.join(r['text']['content'] for r in blocks[image_index-1]['paragraph']['rich_text']) == '第一段加粗'
     assert blocks[image_index+1]['paragraph']['rich_text'][0]['text']['content'] == '第二段'
-    assert ''.join(b['paragraph']['rich_text'][0]['text']['content'] for b in blocks[-3:]) == '长' * 4001
+    assert ''.join(b['paragraph']['rich_text'][0]['text']['content'] for b in [b for b in blocks if b['type'] == 'paragraph'][-3:]) == '长' * 4001
     monkeypatch.setattr(pub, 'append', lambda *a: (_ for _ in ()).throw(RuntimeError('secret')))
     assert pub.publish_social(article)[1] and 'secret' not in str(pub.publish_social(article))
 
@@ -331,3 +337,97 @@ def test_mobile_public_note_schema_and_identity():
     assert len(result['video_urls']) == 1
     with pytest.raises(social.SocialError):
         social.parse_page('小红书', NOTE.replace(NOTE_ID, '0' * 24), html)
+
+
+def test_wechat_rich_reading_structure_and_snapshot():
+    body = f'''<h1 id="activity-name">文章标题</h1><a id="js_name">作者</a><div id="js_content">
+    <h2>一级小节</h2><p>普通<strong>加粗<em>同时斜体</em></strong><span style="font-weight:700;text-decoration:underline">重点</span><br>换行<a href="/s/next">继续阅读</a></p>
+    <blockquote><p>引用内容</p></blockquote><ul><li>第一项</li><li>第二项</li></ul><ol><li>有序项</li></ol>
+    <pre><code>  code &lt;x&gt;\n    next</code></pre><hr>
+    <p style="text-align:center;color:rgb(255,0,0);font-size:20px">图片前</p><img data-src="{PIC}"><p>图片后</p>
+    </div>'''
+    a = social.parse_page('公众号', WECHAT, body)
+    native = [v for k, v in a['blocks'] if k == 'rich']
+    assert [v['type'] for v in native] == ['heading_2', 'paragraph', 'quote', 'bulleted_list_item',
+        'bulleted_list_item', 'numbered_list_item', 'code', 'divider', 'paragraph', 'paragraph']
+    runs = native[1]['paragraph']['rich_text']
+    assert ''.join(r['text']['content'] for r in runs) == '普通加粗同时斜体重点\n换行继续阅读'
+    assert any(r.get('annotations', {}).get('bold') and r.get('annotations', {}).get('italic') for r in runs)
+    assert any(r.get('annotations', {}).get('underline') for r in runs)
+    assert runs[-1]['text']['link']['url'] == 'https://mp.weixin.qq.com/s/next'
+    assert native[6]['code']['rich_text'][0]['text']['content'] == '  code <x>\n    next'
+    snapshot = a['original_html']
+    assert 'text-align:center;color:rgb(255,0,0);font-size:20px' in snapshot
+    assert snapshot.index('图片前') < snapshot.index(PIC) < snapshot.index('图片后')
+
+
+def test_wechat_no_text_loss_when_rich_runs_exceed_notion_limits():
+    text = '内容😀' * 1300
+    a = social.parse_page('公众号', WECHAT, '<h1 id="activity-name">长文</h1><div id="js_content"><p><b>' + text + '</b></p><p>' + ''.join('<em>x</em><b>y</b>' for _ in range(130)) + '</p></div>')
+    blocks = [v for k, v in a['blocks'] if k == 'rich']
+    assert ''.join(r['text']['content'] for b in blocks for r in b[b['type']]['rich_text']) == text + 'xy' * 130
+    assert all(len(b[b['type']]['rich_text']) <= 100 for b in blocks)
+    assert all(len(r['text']['content']) <= 1800 for b in blocks for r in b[b['type']]['rich_text'])
+    assert all(r['annotations']['bold'] for b in blocks[:3] for r in b['paragraph']['rich_text'])
+
+
+def test_wechat_snapshot_strips_active_content_and_unsafe_links():
+    html = '''<h1 id="activity-name">安全正文</h1><div id="js_content"><p onclick="evil()" style="color:red;background-image:url(https://evil.test);position:fixed">正文</p>
+    <script>alert('evil')</script><iframe src="https://evil.test"></iframe>
+    <a href="javascript:evil()">文字保留</a><img src="https://evil.test/pixel">
+    <span style="display:none">隐藏内容</span><p>结尾</p></div>'''
+    a = social.parse_page('公众号', WECHAT, html)
+    snapshot = a['original_html']
+    assert '<script' not in snapshot and 'onclick' not in snapshot and 'javascript:' not in snapshot
+    assert 'evil.test' not in snapshot and 'position:fixed' not in snapshot and '隐藏内容' not in snapshot
+    assert '文字保留' in snapshot and 'color:red' in snapshot and '结尾' in snapshot
+
+
+def test_wechat_layout_upload_failure_keeps_readable_body(monkeypatch):
+    a = social.parse_page('公众号', WECHAT, HTML)
+    publisher = NotionPublisher('fake', 'parent')
+    monkeypatch.setattr(publisher, 'create_collection_page', lambda *a, **kw: ('page', 'https://notion.so/page'))
+    monkeypatch.setattr(publisher, 'upload', lambda p: None)
+    blocks = []
+    monkeypatch.setattr(publisher, 'append', lambda _, b: blocks.extend(b))
+    url, warnings = publisher.publish_social(a)
+    assert url and any('原文排版' in w for w in warnings)
+    assert any('第一段' in str(b) for b in blocks)
+    assert any(b['type'] == 'image' for b in blocks)
+
+
+def test_wechat_original_layout_is_uploaded_and_attached(monkeypatch):
+    a = social.parse_page('公众号', WECHAT, HTML)
+    publisher = NotionPublisher('fake', 'parent')
+    monkeypatch.setattr(publisher, 'create_collection_page', lambda *a, **kw: ('page', 'https://notion.so/page'))
+    paths, blocks = [], []
+    def upload(path):
+        paths.append(path)
+        assert path.suffix == '.html'
+        html = path.read_text()
+        assert '第一段' in html and '加粗' in html and PIC in html
+        return 'layout-upload-id'
+    monkeypatch.setattr(publisher, 'upload', upload)
+    monkeypatch.setattr(publisher, 'append', lambda _, b: blocks.extend(b))
+    _, warnings = publisher.publish_social(a)
+    assert not warnings
+    toggle = next(b for b in blocks if b['type'] == 'toggle')
+    assert toggle['toggle']['children'][0]['embed']['file_upload']['id'] == 'layout-upload-id'
+    assert paths and not paths[0].exists()
+    assert any(b['type'] == 'paragraph' and '第一段' in str(b) for b in blocks)
+
+
+def test_html_embed_rejection_cannot_prevent_body_save(monkeypatch):
+    a = social.parse_page('公众号', WECHAT, HTML)
+    publisher = NotionPublisher('fake', 'parent')
+    monkeypatch.setattr(publisher, 'create_collection_page', lambda *a, **kw: ('page', 'https://notion.so/page'))
+    monkeypatch.setattr(publisher, 'upload', lambda p: 'upload')
+    saved = []
+    def append(_, blocks):
+        if any(b['type'] == 'toggle' for b in blocks):
+            raise RuntimeError('unsupported embed')
+        saved.extend(blocks)
+    monkeypatch.setattr(publisher, 'append', append)
+    _, warnings = publisher.publish_social(a)
+    assert any('第一段' in str(b) for b in saved)
+    assert any('正文已保存' in w for w in warnings)
