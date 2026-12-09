@@ -437,3 +437,24 @@ def test_html_embed_rejection_cannot_prevent_body_save(monkeypatch):
     _, warnings = publisher.publish_social(a)
     assert any('第一段' in str(b) for b in saved)
     assert any('正文已保存' in w for w in warnings)
+
+
+def test_share_link_followed_by_chinese_parenthesis():
+    assert social.find_url('http://xhslink.com/m/4r3zDQRTgtS（小红书图文）') == ('小红书', 'https://xhslink.com/m/4r3zDQRTgtS')
+
+
+def test_unexpected_platform_redirect_does_not_blame_user_link(monkeypatch):
+    calls = install_session(monkeypatch, [Response(status=302,
+        Location='https://www.xiaohongshu.com/website-login/captcha?token=private')])
+    with pytest.raises(social.SocialError, match='分享链接已识别') as error:
+        social.inspect(NOTE)
+    assert 'private' not in str(error.value) and '请分享具体' not in str(error.value)
+    assert len(calls) == 1
+
+
+def test_health_reports_only_valid_deployment_revision(monkeypatch):
+    from src.app import health
+    monkeypatch.setenv('RENDER_GIT_COMMIT', 'a' * 40)
+    assert health()['revision'] == 'a' * 8
+    monkeypatch.setenv('RENDER_GIT_COMMIT', 'not-a-revision')
+    assert 'revision' not in health()

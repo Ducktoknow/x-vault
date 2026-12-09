@@ -585,7 +585,11 @@ def notion_setup():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "service": "x-vault"}
+    result = {"ok": True, "service": "x-vault"}
+    revision = os.getenv("RENDER_GIT_COMMIT", "")
+    if re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+        result["revision"] = revision[:8]
+    return result
 
 
 @app.head("/health", include_in_schema=False)

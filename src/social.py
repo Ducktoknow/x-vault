@@ -11,7 +11,7 @@ from yt_dlp.utils import js_to_json
 
 HOSTS = {'www.xiaohongshu.com': '小红书', 'xiaohongshu.com': '小红书',
          'xhslink.com': '小红书', 'www.xhslink.com': '小红书', 'mp.weixin.qq.com': '公众号'}
-LINKS = re.compile(r'https?://[^\s<>"\'“”，。！？；）]+', re.I)
+LINKS = re.compile(r'https?://[^\s<>"\'“”，。！？；（）【】]+', re.I)
 
 
 class SocialError(ValueError):
@@ -74,7 +74,10 @@ def fetch_page(url):
                         raise SocialError('小红书要求登录后查看，当前服务器无法读取这条笔记；尚未收藏，也未下载视频')
                     if target.hostname == 'mp.weixin.qq.com' and 'captcha' in target.path.lower():
                         raise SocialError('微信要求验证码验证，当前服务器无法读取这篇文章；尚未收藏，请稍后重试')
-                    url = checked_url(destination, source)[1]
+                    try:
+                        url = checked_url(destination, source)[1]
+                    except SocialError as exc:
+                        raise SocialError(source + '分享链接已识别，但平台跳转到了无法解析的页面（可能是验证、内容失效或访问限制）；请稍后重试') from exc
                     continue
                 if response.status_code != 200:
                     raise SocialError('平台暂时无法访问该内容，请确认链接公开可读后重试')
