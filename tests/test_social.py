@@ -458,3 +458,17 @@ def test_health_reports_only_valid_deployment_revision(monkeypatch):
     assert health()['revision'] == 'a' * 8
     monkeypatch.setenv('RENDER_GIT_COMMIT', 'not-a-revision')
     assert 'revision' not in health()
+
+
+@pytest.mark.parametrize('location,reason', [
+    ('https://www.xiaohongshu.com/404?redirectPath=secret', '内容不可用'),
+    ('https://www.xiaohongshu.com/website-login/captcha?token=secret', '登录或验证'),
+    ('https://evil.test/secret?token=secret', '尚未支持'),
+])
+def test_redirect_diagnostics_are_actionable_and_redacted(monkeypatch, location, reason):
+    calls = install_session(monkeypatch, [Response(status=302, Location=location)])
+    with pytest.raises(social.SocialError) as error:
+        social.inspect(NOTE)
+    assert reason in str(error.value) and '跳转：' in str(error.value)
+    assert 'secret' not in str(error.value) and 'evil.test' not in str(error.value)
+    assert len(calls) == 1

@@ -53,6 +53,24 @@ def find_url(text):
     return None
 
 
+def redirect_failure(destination, source):
+    """Describe access gates without exposing query tokens or arbitrary path values."""
+    target = urlsplit(destination)
+    host = target.hostname or ''
+    known = {'login', 'website-login', 'captcha', '404', 'error', 'not-found',
+             'explore', 'discovery', 'item', 'mp', 'wappoc_appmsgcaptcha', 's'}
+    path = '/' + '/'.join(part if part.lower() in known else '[其他]'
+                          for part in target.path.strip('/').split('/')[:5])
+    location = (host if host in HOSTS else '[外部域名]') + path
+    if 'captcha' in target.path.lower() or 'login' in target.path.lower():
+        reason = '平台要求登录或验证，当前服务器未取得正文'
+    elif any(part in target.path.lower().split('/') for part in ('404', 'not-found')):
+        reason = '平台返回内容不可用页面；不代表笔记已删除，也可能是服务器访问受限'
+    else:
+        reason = '平台返回了尚未支持的跳转地址'
+    return SocialError(source + '分享链接已识别，但' + reason + '（跳转：' + location + '）；未收藏或下载')
+
+
 def fetch_page(url):
     source, url = checked_url(url)
     deadline = time.monotonic() + 20
@@ -77,7 +95,7 @@ def fetch_page(url):
                     try:
                         url = checked_url(destination, source)[1]
                     except SocialError as exc:
-                        raise SocialError(source + '分享链接已识别，但平台跳转到了无法解析的页面（可能是验证、内容失效或访问限制）；请稍后重试') from exc
+                        raise redirect_failure(destination, source) from exc
                     continue
                 if response.status_code != 200:
                     raise SocialError('平台暂时无法访问该内容，请确认链接公开可读后重试')
