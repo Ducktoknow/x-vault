@@ -236,6 +236,8 @@ def reconnect(db_connection, token, parent_page_id, database_id, *, publisher_fa
     if parent.get("type") != "page_id" or parent_id != parent_page_id.replace("-", "").lower():
         raise NotionSetupError("该数据库不在已授权的收藏父页面下，请选择正确的数据库链接")
     sources = obj.get("data_sources") or []
+    if len(sources) > 1:
+        raise NotionSetupError("该数据库包含多个数据源，无法安全确定收藏位置，请选择单一数据源的收藏库")
     source_id = str(sources[0].get("id") or "") if sources and isinstance(sources[0], dict) else ""
     if not UUID.fullmatch(source_id):
         raise NotionSetupError("该数据库没有可用的数据源")
@@ -256,3 +258,38 @@ def reconnect(db_connection, token, parent_page_id, database_id, *, publisher_fa
                     VALUES (1,?,?,?,?,?)""", (parent_page_id, dbid, source_id,
                            obj.get("url") or "https://www.notion.so/" + dbid, int(time.time())))
             return dict(read(db))
+
+def recover_existing(db_connection, token, parent_page_id, *, publisher_factory=NotionPublisher):
+    """Recover a unique existing collection under the authorized parent; never create one."""
+    from .notion_config import NotionSetupError
+    normalize = lambda value: str(value).replace('-', '').lower()
+    with db_connection() as db:
+        existing = read(db)
+        if existing:
+            if normalize(existing['parent_page_id']) != normalize(parent_page_id):
+                raise NotionSetupError('收藏父页面已改变，请在设置中重新连接原有收藏库')
+            return dict(existing)
+    notion = publisher_factory(token, parent_page_id)
+    candidates = set()
+    params = {'page_size': 100}
+    seen_cursors = set()
+    while True:
+        page = notion.call('GET', f'/blocks/{parent_page_id}/children', params=dict(params))
+        for block in page.get('results') or []:
+            if block.get('type') != 'child_database' or block.get('archived') or block.get('in_trash'):
+                continue
+            title = re.sub(r'[\s_-]+', '', (block.get('child_database') or {}).get('title', '')).lower()
+            if title in ('xvault', 'xvault收藏库') and UUID.fullmatch(str(block.get('id') or '')):
+                candidates.add(block['id'])
+        if not page.get('has_more'):
+            break
+        cursor = page.get('next_cursor')
+        if not cursor or cursor in seen_cursors:
+            raise NotionSetupError('收藏库列表读取不完整，请稍后重试或手动连接已有收藏库')
+        seen_cursors.add(cursor)
+        params['start_cursor'] = cursor
+    if not candidates:
+        raise NotionSetupError('未找到原有 X Vault 收藏库，请在 Notion 设置中使用「连接已有收藏库」；本次未创建独立页面')
+    if len(candidates) != 1:
+        raise NotionSetupError('找到多个 X Vault 收藏库，请在 Notion 设置中选择原有数据库；本次未创建独立页面')
+    return reconnect(db_connection, token, parent_page_id, candidates.pop(), publisher_factory=publisher_factory)

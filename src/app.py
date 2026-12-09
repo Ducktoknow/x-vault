@@ -86,7 +86,12 @@ def require_auth(request: Request):
         raise HTTPException(status_code=401, detail="请先填写个人 API Token")
 
 
-def collection_data_source_id():
+def collection_data_source_id(*, recover=False):
+    if recover:
+        token, parent, _ = notion_credentials()
+        if not token or not parent:
+            raise notion_config.NotionSetupError('请先连接 Notion')
+        return notion_database.recover_existing(conn, token, parent)['data_source_id']
     with conn() as db:
         entry = notion_database.read(db)
         return entry["data_source_id"] if entry else None
@@ -342,7 +347,14 @@ def save_social(text, action, request=None):
         return {"status": "setup_required", "message": "尚未连接 Notion，请在 X Vault 网页连接 Notion",
                 "setup_url": "/setup/notion"}
     try:
-        publisher = NotionPublisher(token, parent, data_source_id=collection_data_source_id())
+        source_id = collection_data_source_id(recover=True)
+    except notion_config.NotionSetupError as exc:
+        return {'status': 'setup_required', 'message': str(exc), 'setup_url': '/setup/notion'}
+    except Exception:
+        return {'status': 'setup_required', 'message': '无法确认原有收藏库，请检查 Notion 授权并连接已有收藏库；本次未创建独立页面',
+                'setup_url': '/setup/notion'}
+    try:
+        publisher = NotionPublisher(token, parent, data_source_id=source_id)
         if action == 'notion_upload' and article['kind'] == '视频':
             with tempfile.TemporaryDirectory(prefix='transfer-xhs-', dir=TEMP_DIR) as directory:
                 video_path = xhs_video.download(article['url'], Path(directory), MAX_FILE_MB)

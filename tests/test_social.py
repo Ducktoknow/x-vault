@@ -7,7 +7,13 @@ import pytest
 from fastapi.testclient import TestClient
 from src import social, xhs_video
 from src.notion import NotionPublisher
-from tests.test_two_shortcuts import app_for, idle, HEADERS
+from tests.test_two_shortcuts import app_for as base_app_for, idle, HEADERS
+
+
+def app_for(monkeypatch, root, **kwargs):
+    mod = base_app_for(monkeypatch, root, **kwargs)
+    monkeypatch.setattr(mod, "collection_data_source_id", lambda **kw: "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb")
+    return mod
 
 NOTE_ID = '6411cf99000000001300b6d9'
 NOTE = 'https://www.xiaohongshu.com/explore/' + NOTE_ID
