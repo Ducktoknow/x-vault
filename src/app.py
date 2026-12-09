@@ -383,9 +383,12 @@ def download_xhs_video(ticket: str):
         return FileResponse(target, filename=target.name, media_type=tiktok_video.content_type(target),
             headers={'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'},
             background=BackgroundTask(shutil.rmtree, work, ignore_errors=True))
+    except social.SocialError as exc:
+        shutil.rmtree(work, ignore_errors=True)
+        raise HTTPException(502, detail=str(exc)) from exc
     except Exception as exc:
         shutil.rmtree(work, ignore_errors=True)
-        raise HTTPException(502, detail='小红书视频下载失败，请稍后重试') from exc
+        raise HTTPException(502, detail='小红书视频文件传输失败，请稍后重试') from exc
 
 
 async def bookmark_tiktok_video(text: str):

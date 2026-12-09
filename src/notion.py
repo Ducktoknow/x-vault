@@ -327,7 +327,7 @@ class NotionPublisher:
     def publish_social(self, article, video_path=None):
         """Save ordered public article blocks without downloading video files."""
         page_id, page_url = self.create_collection_page(
-            article['title'], article['url'], article['source'], article['kind'],
+            article['source'] + '｜' + article['title'], article['url'], article['source'], article['kind'],
             author=article['author'])
         warnings = list(article['warnings']) + self._schema_warnings
         blocks = [text_block('heading_1', article['title'][:1800]),

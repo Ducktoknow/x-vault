@@ -123,7 +123,7 @@ def image_url(value):
         p = urlsplit(value)
         if p.scheme in ('http', 'https') and not p.username and not p.password and not p.port and len(value) < 1800:
             host = p.hostname or ''
-            if any(host == d or host.endswith('.' + d) for d in ('xhscdn.com', 'qpic.cn', 'qlogo.cn')):
+            if host == 'ci.xiaohongshu.com' or any(host == d or host.endswith('.' + d) for d in ('xhscdn.com', 'rednotecdn.com', 'qpic.cn', 'qlogo.cn')):
                 return p._replace(scheme='https').geturl()
     except ValueError:
         pass
@@ -374,7 +374,7 @@ def parse_page(source, url, html):
                 if image:
                     blocks.append(('image', image))
                 else:
-                    warnings.append('部分图片无法保存，请查看原文')
+                    warnings.append('部分图片地址不受支持，未保存；请查看原文')
         except (ValueError, KeyError, TypeError, AttributeError):
             raise SocialError('小红书正文暂不可读取，可能需要登录、验证或内容已删除；未创建空收藏')
     if source == '小红书' and kind == '视频' and title and not blocks and video_urls:

@@ -133,6 +133,7 @@ def test_publisher_order_long_text_and_partial_write(monkeypatch):
     monkeypatch.setattr(pub, 'append', lambda _, b: blocks.extend(b))
     url, warnings = pub.publish_social(article)
     assert not warnings and url == 'https://notion.so/page'
+    assert metadata[0][0][0] == '公众号｜测试文章'
     assert metadata[0][0][2:4] == ('公众号', '文章')
     assert metadata[0][1] == {'author': '作者甲'}
     image_index = next(i for i, b in enumerate(blocks) if b['type'] == 'image')
@@ -567,3 +568,36 @@ def test_fake_mp4_zip_cannot_be_delivered_as_video(monkeypatch, tmp_path):
     monkeypatch.setattr(xhs_video.yt_dlp, 'YoutubeDL', YDL)
     with pytest.raises(social.SocialError, match='真正的 MP4'):
         xhs_video.download(NOTE, tmp_path, 1)
+
+
+@pytest.mark.parametrize('host', ['sns-web-i10.rednotecdn.com', 'sns-video.rednotecdn.com', 'ci.xiaohongshu.com'])
+def test_rednote_media_hosts_are_supported(host):
+    url = 'http://' + host + '/asset?signature=keep'
+    assert social.image_url(url) == 'https://' + host + '/asset?signature=keep'
+
+
+@pytest.mark.parametrize('host', ['rednotecdn.com.evil.test', 'evilrednotecdn.com', 'ci.xiaohongshu.com.evil.test'])
+def test_media_aliases_do_not_accept_lookalike_domains(host):
+    assert social.image_url('https://' + host + '/asset') is None
+
+
+def test_rednote_cdn_images_and_video_are_not_dropped():
+    raw = xhs_html(True).replace('sns-webpic.xhscdn.com', 'sns-web-i10.rednotecdn.com')
+    raw = raw.replace('"type": "video"', '"type": "video", "video": {"media": {"stream": {"h264": [{"masterUrl": "https://sns-video.rednotecdn.com/v.mp4"}]}}}')
+    a = social.parse_page('小红书', NOTE, raw)
+    assert len([v for k, v in a['blocks'] if k == 'image']) == 2
+    assert a['video_urls'] == ['https://sns-video.rednotecdn.com/v.mp4']
+    assert not a['warnings']
+
+
+
+def test_xhs_collection_title_has_platform_prefix_but_body_keeps_original(monkeypatch):
+    a = social.parse_page('小红书', NOTE, xhs_html())
+    a['blocks'] = [('text', '正文')]
+    p = NotionPublisher('fake', 'parent')
+    titles, blocks = [], []
+    monkeypatch.setattr(p, 'create_collection_page', lambda title, *args, **kw: (titles.append(title) or ('page', 'https://notion.so/page')))
+    monkeypatch.setattr(p, 'append', lambda _, b: blocks.extend(b))
+    p.publish_social(a)
+    assert titles == ['小红书｜笔记标题']
+    assert blocks[0]['heading_1']['rich_text'][0]['text']['content'] == '笔记标题'
