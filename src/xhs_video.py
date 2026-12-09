@@ -14,31 +14,41 @@ _LOCK = threading.Lock()
 _SLOTS = threading.BoundedSemaphore(2)
 
 
-def issue_ticket(url):
+def issue_ticket(url, *, article=None):
     source, url = checked_url(url, '小红书')
     if '/explore/' not in url and '/discovery/item/' not in url:
         raise SocialError('请先解析小红书笔记链接')
+    preview = None
+    if article is not None:
+        if article.get('kind') != '视频' or checked_url(article.get('url', ''), '小红书')[1] != url:
+            raise SocialError('已解析视频与下载链接不匹配，请重新解析')
+        preview = {key: article.get(key) for key in ('kind', 'title', 'url', 'original_video_url')}
+        preview['video_urls'] = list(article.get('video_urls') or [])
     now = time.time()
     with _LOCK:
-        for key, (_, expiry) in list(_TICKETS.items()):
+        for key, (_, _, expiry) in list(_TICKETS.items()):
             if expiry <= now:
                 del _TICKETS[key]
         if len(_TICKETS) >= 100:
             raise SocialError('下载请求过多，请稍后重试')
         token = secrets.token_urlsafe(32)
-        _TICKETS[token] = (url, now + 300)
+        _TICKETS[token] = (url, preview, now + 300)
     return token
 
 
-def claim_ticket(token):
+def claim_ticket(token, *, prepared=False):
     with _LOCK:
         item = _TICKETS.pop(token, None)
-    return item[0] if item and item[1] > time.time() else None
+    if not item or item[2] <= time.time():
+        return None
+    return (item[0], item[1]) if prepared else item[0]
 
 
-def download(url, directory, max_file_mb):
+def download(url, directory, max_file_mb, *, prepared=None):
     _, url = checked_url(url, '小红书')
-    article = inspect(url)
+    article = prepared if prepared is not None else inspect(url)
+    if checked_url(article.get('url', ''), '小红书')[1] != url:
+        raise SocialError('视频信息与下载链接不匹配，请重新解析')
     if article['kind'] != '视频' or not (article.get('video_urls') or article.get('original_video_url')):
         raise SocialError('未获得可下载的小红书视频地址，请稍后重试')
     limit = max(1, min(int(max_file_mb), 150)) * 1024 * 1024

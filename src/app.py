@@ -336,7 +336,7 @@ def save_social(text, action, request=None):
     if action in ('download', 'download_only', 'local'):
         if article['kind'] != '视频' or article['source'] != '小红书':
             return {"status": "failed", "message": "此内容不是小红书视频，请使用「收藏到稍后看」"}
-        ticket = xhs_video.issue_ticket(article['url'])
+        ticket = xhs_video.issue_ticket(article['url'], article=article)
         url = str(request.url_for('download_xhs_mp4', ticket=ticket)) if request else '/api/xhs/download/' + ticket + '/video.mp4'
         if request and request.headers.get('x-forwarded-proto', '').lower() == 'https' and url.startswith('http://'):
             url = 'https://' + url[len('http://'):]
@@ -373,13 +373,14 @@ def save_social(text, action, request=None):
 @app.get('/api/xhs/download/{ticket}/video.mp4', name='download_xhs_mp4')
 @app.get('/api/xhs/download/{ticket}')
 def download_xhs_video(ticket: str):
-    url = xhs_video.claim_ticket(ticket)
-    if url is None:
+    claimed = xhs_video.claim_ticket(ticket, prepared=True)
+    if claimed is None:
         raise HTTPException(404, detail='下载链接已使用或超过五分钟，请重新解析')
     cleanup_stale_transfers()
+    url, prepared = claimed
     work = Path(tempfile.mkdtemp(prefix='transfer-xhs-', dir=TEMP_DIR))
     try:
-        target = xhs_video.download(url, work, MAX_FILE_MB)
+        target = xhs_video.download(url, work, MAX_FILE_MB, prepared=prepared)
         return FileResponse(target, filename=target.name, media_type=tiktok_video.content_type(target),
             headers={'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'},
             background=BackgroundTask(shutil.rmtree, work, ignore_errors=True))
