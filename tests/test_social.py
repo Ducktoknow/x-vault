@@ -614,8 +614,38 @@ def test_original_media_identifiers_preferred_without_fabricating_keys():
     assert a['image_fallbacks'][a['blocks'][-1][1]] == 'https://sns-webpic.xhscdn.com/preview'
 
 
-def test_oversized_original_video_not_silently_replaced_with_share_version(monkeypatch, tmp_path):
-    monkeypatch.setattr(xhs_video, 'inspect', lambda _: {'kind': '视频', 'url': NOTE, 'video_urls': ['https://sns-video.xhscdn.com/share.mp4'], 'original_video_url': 'https://sns-video-bd.xhscdn.com/original.mp4'})
+def test_oversized_original_video_falls_back_to_playback(monkeypatch, tmp_path):
+    playback = 'https://sns-video.xhscdn.com/share.mp4'
+    monkeypatch.setattr(xhs_video, 'inspect', lambda _: {'kind': '视频', 'title': '视频', 'url': NOTE, 'video_urls': [playback], 'original_video_url': 'https://sns-video-bd.xhscdn.com/original.mp4'})
     monkeypatch.setattr(xhs_video.requests, 'head', lambda *a, **kw: Response(**{'Content-Length': str(400 * 1024 * 1024)}))
-    with pytest.raises(social.SocialError, match='原视频约 400 MiB'):
-        xhs_video.download(NOTE, tmp_path, 100)
+    class YDL:
+        def __init__(self, opts): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def process_ie_result(self, info, download):
+            assert [f['url'] for f in info['formats']] == [playback]
+            (tmp_path / 'xiaohongshu-test.mp4').write_bytes(b'\x00\x00\x00\x18ftypisomdata')
+    monkeypatch.setattr(xhs_video.yt_dlp, 'YoutubeDL', YDL)
+    assert xhs_video.download(NOTE, tmp_path, 100).suffix == '.mp4'
+
+
+def test_original_failure_cleans_partial_before_playback(monkeypatch, tmp_path):
+    from yt_dlp.utils import DownloadError
+    original, playback = 'https://sns-video-bd.xhscdn.com/original.mp4', 'https://sns-video.xhscdn.com/share.mp4'
+    monkeypatch.setattr(xhs_video, 'inspect', lambda _: {'kind': '视频', 'title': '视频', 'url': NOTE, 'video_urls': [playback], 'original_video_url': original})
+    monkeypatch.setattr(xhs_video.requests, 'head', lambda *a, **kw: Response(**{'Content-Length': '100'}))
+    calls = []
+    class YDL:
+        def __init__(self, opts): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def process_ie_result(self, info, download):
+            calls.append(info['formats'][0]['url'])
+            if calls[-1] == original:
+                (tmp_path / 'xiaohongshu-test.mp4.part').write_bytes(b'partial')
+                raise DownloadError('expired')
+            assert not list(tmp_path.glob('*.part'))
+            (tmp_path / 'xiaohongshu-test.mp4').write_bytes(b'\x00\x00\x00\x18ftypisomdata')
+    monkeypatch.setattr(xhs_video.yt_dlp, 'YoutubeDL', YDL)
+    assert xhs_video.download(NOTE, tmp_path, 100).suffix == '.mp4'
+    assert calls == [original, playback]
