@@ -341,7 +341,7 @@ def save_social(text, action, request=None):
         if request and request.headers.get('x-forwarded-proto', '').lower() == 'https' and url.startswith('http://'):
             url = 'https://' + url[len('http://'):]
         return {"status": "download_ready", "download_url": url,
-                "message": "视频已识别，优先下载原版；原版超限或不可用时使用播放版（可能带水印）。文件保存前不算成功"}
+                "message": "视频已识别，正在下载平台播放版（可能带水印）；文件保存前不算成功"}
     token, parent, _ = notion_credentials()
     if not token or not parent:
         return {"status": "setup_required", "message": "尚未连接 Notion，请在 X Vault 网页连接 Notion",

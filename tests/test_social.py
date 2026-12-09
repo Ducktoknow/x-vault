@@ -614,10 +614,9 @@ def test_original_media_identifiers_preferred_without_fabricating_keys():
     assert a['image_fallbacks'][a['blocks'][-1][1]] == 'https://sns-webpic.xhscdn.com/preview'
 
 
-def test_oversized_original_video_falls_back_to_playback(monkeypatch, tmp_path):
+def test_video_download_ignores_original_and_uses_playback(monkeypatch, tmp_path):
     playback = 'https://sns-video.xhscdn.com/share.mp4'
     monkeypatch.setattr(xhs_video, 'inspect', lambda _: {'kind': '视频', 'title': '视频', 'url': NOTE, 'video_urls': [playback], 'original_video_url': 'https://sns-video-bd.xhscdn.com/original.mp4'})
-    monkeypatch.setattr(xhs_video.requests, 'head', lambda *a, **kw: Response(**{'Content-Length': str(400 * 1024 * 1024)}))
     class YDL:
         def __init__(self, opts): pass
         def __enter__(self): return self
@@ -629,11 +628,10 @@ def test_oversized_original_video_falls_back_to_playback(monkeypatch, tmp_path):
     assert xhs_video.download(NOTE, tmp_path, 100).suffix == '.mp4'
 
 
-def test_original_failure_cleans_partial_before_playback(monkeypatch, tmp_path):
+def test_original_is_never_requested_even_when_available(monkeypatch, tmp_path):
     from yt_dlp.utils import DownloadError
     original, playback = 'https://sns-video-bd.xhscdn.com/original.mp4', 'https://sns-video.xhscdn.com/share.mp4'
     monkeypatch.setattr(xhs_video, 'inspect', lambda _: {'kind': '视频', 'title': '视频', 'url': NOTE, 'video_urls': [playback], 'original_video_url': original})
-    monkeypatch.setattr(xhs_video.requests, 'head', lambda *a, **kw: Response(**{'Content-Length': '100'}))
     calls = []
     class YDL:
         def __init__(self, opts): pass
@@ -648,7 +646,7 @@ def test_original_failure_cleans_partial_before_playback(monkeypatch, tmp_path):
             (tmp_path / 'xiaohongshu-test.mp4').write_bytes(b'\x00\x00\x00\x18ftypisomdata')
     monkeypatch.setattr(xhs_video.yt_dlp, 'YoutubeDL', YDL)
     assert xhs_video.download(NOTE, tmp_path, 100).suffix == '.mp4'
-    assert calls == [original, playback]
+    assert calls == [playback]
 
 
 def test_prepared_ticket_preserves_single_use_video_snapshot(monkeypatch):
@@ -677,3 +675,11 @@ def test_prepared_download_does_not_reparse_platform_page(monkeypatch, tmp_path)
 def test_prepared_ticket_rejects_mismatched_note():
     with pytest.raises(social.SocialError, match='不匹配'):
         xhs_video.issue_ticket(NOTE, article={'kind': '视频', 'url': NOTE.replace(NOTE_ID, '0'*24)})
+
+
+
+def test_original_only_note_is_not_downloaded(monkeypatch, tmp_path):
+    monkeypatch.setattr(xhs_video, 'inspect', lambda _: {'kind': '视频', 'url': NOTE,
+        'original_video_url': 'https://sns-video-bd.xhscdn.com/huge.mp4', 'video_urls': []})
+    with pytest.raises(social.SocialError, match='未获得可下载'):
+        xhs_video.download(NOTE, tmp_path, 100)
