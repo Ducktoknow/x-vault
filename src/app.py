@@ -337,7 +337,7 @@ def save_social(text, action, request=None):
         if article['kind'] != '视频' or article['source'] != '小红书':
             return {"status": "failed", "message": "此内容不是小红书视频，请使用「收藏到稍后看」"}
         ticket = xhs_video.issue_ticket(article['url'])
-        url = str(request.url_for('download_xhs_video', ticket=ticket)) if request else '/api/xhs/download/' + ticket
+        url = str(request.url_for('download_xhs_mp4', ticket=ticket)) if request else '/api/xhs/download/' + ticket + '/video.mp4'
         if request and request.headers.get('x-forwarded-proto', '').lower() == 'https' and url.startswith('http://'):
             url = 'https://' + url[len('http://'):]
         return {"status": "download_ready", "download_url": url,
@@ -370,6 +370,7 @@ def save_social(text, action, request=None):
                 else '✅ ' + article['source'] + '已收藏到 Notion')}
 
 
+@app.get('/api/xhs/download/{ticket}/video.mp4', name='download_xhs_mp4')
 @app.get('/api/xhs/download/{ticket}')
 def download_xhs_video(ticket: str):
     url = xhs_video.claim_ticket(ticket)
@@ -380,7 +381,7 @@ def download_xhs_video(ticket: str):
     try:
         target = xhs_video.download(url, work, MAX_FILE_MB)
         return FileResponse(target, filename=target.name, media_type=tiktok_video.content_type(target),
-            headers={'Cache-Control': 'private, no-store'},
+            headers={'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'},
             background=BackgroundTask(shutil.rmtree, work, ignore_errors=True))
     except Exception as exc:
         shutil.rmtree(work, ignore_errors=True)

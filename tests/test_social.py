@@ -181,7 +181,12 @@ def test_video_choice_bookmark_download_and_cleanup(monkeypatch, tmp_path):
         r = c.post('/api/shortcut/save', headers={**HEADERS, 'x-forwarded-proto': 'https'},
                    json={'url': NOTE, 'video_action': 'download_only'}).json()
         assert r['status'] == 'download_ready' and r['download_url'].startswith('https://')
-        assert c.get(r['download_url']).content == b'video'
+        assert r['download_url'].endswith('/video.mp4')
+        response = c.get(r['download_url'])
+        assert response.content == b'video'
+        assert response.headers['content-type'].startswith('video/mp4')
+        assert '.mp4' in response.headers['content-disposition']
+        assert '.zip' not in response.headers['content-disposition']
         assert c.get(r['download_url']).status_code == 404
         assert not work[0].exists() and len(saved) == 1
 
@@ -221,9 +226,9 @@ def test_downloader_limits_and_extractor(monkeypatch, tmp_path):
         def process_ie_result(self, info, download):
             assert download
             self.opts['progress_hooks'][0]({'downloaded_bytes': 4})
-            (tmp_path / 'video.mp4').write_bytes(b'file')
+            (tmp_path / 'video.mp4').write_bytes(b'\x00\x00\x00\x18ftypisomdata')
     monkeypatch.setattr(xhs_video.yt_dlp, 'YoutubeDL', YDL)
-    assert xhs_video.download(NOTE, tmp_path, 1).read_bytes() == b'file'
+    assert xhs_video.download(NOTE, tmp_path, 1).read_bytes().startswith(b'\x00\x00\x00\x18ftyp')
     (tmp_path / 'second.mp4').write_bytes(b'other')
     with pytest.raises(social.SocialError): xhs_video.download(NOTE, tmp_path, 1)
 
@@ -249,6 +254,7 @@ def test_web_notion_video_upload_and_temp_cleanup(monkeypatch, tmp_path):
 
 
 def test_notion_video_upload_failure_is_partial(monkeypatch, tmp_path):
+    monkeypatch.setattr(social, 'download_image', lambda url, directory: tmp_path / 'image.jpg')
     article = social.parse_page('小红书', NOTE, xhs_html(True))
     publisher = NotionPublisher('fake', 'parent')
     monkeypatch.setattr(publisher, 'create_collection_page', lambda *a, **kw: ('id', 'https://notion.so/page'))
@@ -515,3 +521,49 @@ def test_localized_rednote_note_and_login(monkeypatch):
     assert social.find_url(url)[1] == url
     install_session(monkeypatch, [Response(status=302, Location='https://www.rednote.com/en/login')])
     with pytest.raises(social.SocialError, match='登录'): social.inspect(url)
+
+
+def test_rednote_author_camelcase():
+    raw = xhs_html().replace('nickname', 'nickName')
+    assert social.parse_page('小红书', NOTE, raw)['author'] == '作者乙'
+
+
+def test_xhs_images_uploaded_in_order_and_tempfiles_cleaned(monkeypatch, tmp_path):
+    article = social.parse_page('小红书', NOTE, xhs_html())
+    paths = []
+    def download(url, directory):
+        path = Path(directory) / 'image.jpg'
+        path.write_bytes(b'jpeg')
+        paths.append((path, url))
+        return path
+    monkeypatch.setattr(social, 'download_image', download)
+    pub = NotionPublisher('fake', 'parent')
+    monkeypatch.setattr(pub, 'create_collection_page', lambda *a, **kw: ('id', 'https://notion.so/page'))
+    monkeypatch.setattr(pub, 'upload', lambda p: 'upload-' + str(len(paths)))
+    blocks = []
+    monkeypatch.setattr(pub, 'append', lambda _, b: blocks.extend(b))
+    assert not pub.publish_social(article)[1]
+    assert [b['image']['file_upload']['id'] for b in blocks if b['type']=='image'] == ['upload-1', 'upload-2']
+    assert all(not p.exists() for p, url in paths)
+
+
+def test_image_download_validates_actual_bytes_and_size(monkeypatch, tmp_path):
+    install_session(monkeypatch, [Response(b'\xff\xd8\xff'+b'a'*20)])
+    assert social.download_image('https://sns-webpic.xhscdn.com/image', tmp_path).suffix == '.jpg'
+    install_session(monkeypatch, [Response(b'<html>blocked</html>')])
+    with pytest.raises(social.SocialError): social.download_image('https://sns-webpic.xhscdn.com/image', tmp_path)
+    install_session(monkeypatch, [Response(b'a'*(4*1024*1024+1))])
+    with pytest.raises(social.SocialError): social.download_image('https://sns-webpic.xhscdn.com/image', tmp_path)
+
+
+def test_fake_mp4_zip_cannot_be_delivered_as_video(monkeypatch, tmp_path):
+    monkeypatch.setattr(xhs_video, 'inspect', lambda _: {'kind': '视频', 'url': NOTE, 'title': '视频', 'video_urls': ['https://sns-video.xhscdn.com/v.mp4']})
+    class YDL:
+        def __init__(self, options): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def process_ie_result(self, *args, **kwargs):
+            (tmp_path / 'fake.mp4').write_bytes(b'PK\x03\x04zip-content')
+    monkeypatch.setattr(xhs_video.yt_dlp, 'YoutubeDL', YDL)
+    with pytest.raises(social.SocialError, match='真正的 MP4'):
+        xhs_video.download(NOTE, tmp_path, 1)

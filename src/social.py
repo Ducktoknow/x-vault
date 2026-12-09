@@ -358,7 +358,7 @@ def parse_page(source, url, html):
             title = str(note.get('title') or '').strip()
             desc = str(note.get('desc') or '').strip()
             title = title or desc.split('\n')[0][:100]
-            author = str((note.get('user') or {}).get('nickname') or '')
+            author = str((note.get('user') or {}).get('nickname') or (note.get('user') or {}).get('nickName') or '')
             kind = '视频' if note.get('type') == 'video' else '帖子'
             blocks = [('text', p.strip()) for p in desc.split('\n') if p.strip()]
             if kind == '视频':
@@ -396,3 +396,40 @@ def inspect(text):
         return parse_page(source, url, html)
     except requests.RequestException as exc:
         raise SocialError('平台连接失败或超时，请稍后重试') from exc
+
+
+
+def download_image(url, directory):
+    """Bounded CDN-only fetch; reject HTML and validate actual image bytes."""
+    from pathlib import Path
+    from .archive import verify_image_file
+    checked = image_url(url)
+    if not checked:
+        raise SocialError('图片地址不是支持的平台 CDN')
+    with requests.Session() as session:
+        session.trust_env = False
+        for _ in range(4):
+            with session.get(checked, stream=True, allow_redirects=False, timeout=(5, 10),
+                             headers={'User-Agent': 'Mozilla/5.0', 'Referer': 'https://www.xiaohongshu.com/'}) as response:
+                if response.status_code in (301, 302, 303, 307, 308):
+                    checked = image_url(urljoin(checked, response.headers.get('Location', '')))
+                    if not checked:
+                        raise SocialError('图片跳转地址不受支持')
+                    continue
+                if response.status_code != 200:
+                    raise SocialError('平台图片读取失败')
+                data = bytearray()
+                for chunk in response.iter_content(65536):
+                    data.extend(chunk)
+                    if len(data) > 4 * 1024 * 1024:
+                        raise SocialError('图片超过 4 MiB 上传上限')
+                suffix = ('.jpg' if data.startswith(b'\xff\xd8\xff') else '.png' if data.startswith(b'\x89PNG')
+                          else '.webp' if data[:4] == b'RIFF' and data[8:12] == b'WEBP'
+                          else '.gif' if data[:4] == b'GIF8' else None)
+                if not suffix:
+                    raise SocialError('平台未返回可上传的图片文件')
+                target = Path(directory) / ('image' + suffix)
+                target.write_bytes(data)
+                verify_image_file(target)
+                return target
+    raise SocialError('图片跳转次数过多')

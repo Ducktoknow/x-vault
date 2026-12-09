@@ -337,7 +337,7 @@ class NotionPublisher:
             blocks.append(paragraph('视频未下载；可通过原文观看，或使用「下载视频到相册」快捷指令。'))
         for url in article.get('video_urls', []):
             blocks.append(paragraph('视频解析直链（可能过期，失效后请使用原文重新解析）', url))
-        if any(kind == 'image' for kind, _ in article['blocks']):
+        if article['source'] != '小红书' and any(kind == 'image' for kind, _ in article['blocks']):
             blocks.append(paragraph('图片引用平台原图，可能受防盗链或链接有效期限制；请保留原文。'))
         layout_block = None
         if article.get('original_html'):
@@ -358,6 +358,19 @@ class NotionPublisher:
             if kind == 'rich':
                 blocks.append(value)
             elif kind == 'image':
+                if article['source'] == '小红书':
+                    try:
+                        from .social import download_image
+                        with tempfile.TemporaryDirectory(prefix='xhs-image-') as directory:
+                            image_path = download_image(value, directory)
+                            upload_id = self.upload(image_path)
+                        if not upload_id:
+                            raise ValueError('upload limit')
+                        blocks.append({'object': 'block', 'type': 'image', 'image': {
+                            'type': 'file_upload', 'file_upload': {'id': upload_id}}})
+                        continue
+                    except Exception:
+                        warnings.append('图片上传 Notion 未完成，已保留平台图片链接；显示可能受平台限制')
                 blocks.append({'object': 'block', 'type': 'image', 'image': {
                     'type': 'external', 'external': {'url': value}}})
             else:

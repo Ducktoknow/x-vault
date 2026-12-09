@@ -52,7 +52,7 @@ def download(url, directory, max_file_mb):
         with yt_dlp.YoutubeDL({
             'quiet': True, 'no_warnings': True, 'noplaylist': True,
             'allowed_extractors': ['XiaoHongShu'], 'socket_timeout': 15,
-            'retries': 1, 'fragment_retries': 1, 'format': 'best[ext=mp4]/best',
+            'retries': 1, 'fragment_retries': 1, 'format': 'best[ext=mp4]',
             'outtmpl': str(Path(directory) / 'xiaohongshu-%(id)s.%(ext)s'),
             'restrictfilenames': True, 'max_filesize': limit, 'progress_hooks': [check_size],
         }) as ydl:
@@ -69,7 +69,11 @@ def download(url, directory, max_file_mb):
                  if p.is_file() and not p.is_symlink() and p.suffix in ('.mp4', '.webm', '.mov')]
         if len(files) != 1 or not 0 < files[0].stat().st_size <= limit:
             raise SocialError('未获得有效的单个视频文件，可能受平台限制或超过大小上限')
-        return files[0]
+        path = files[0]
+        header = path.open('rb').read(12)
+        if path.suffix.lower() != '.mp4' or len(header) < 12 or header[4:8] != b'ftyp':
+            raise SocialError('未获得真正的 MP4 视频，未生成 ZIP 或其他替代文件')
+        return path
     except DownloadError as exc:
         raise SocialError('小红书视频下载失败，可能需要登录或验证，请稍后重试') from exc
     finally:
