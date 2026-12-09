@@ -1,0 +1,333 @@
+"""Public platform parsing, existing shortcut contract and transfer lifecycle."""
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from fastapi.testclient import TestClient
+from src import social, xhs_video
+from src.notion import NotionPublisher
+from tests.test_two_shortcuts import app_for, idle, HEADERS
+
+NOTE_ID = '6411cf99000000001300b6d9'
+NOTE = 'https://www.xiaohongshu.com/explore/' + NOTE_ID
+WECHAT = 'https://mp.weixin.qq.com/s/abc_def'
+PIC = 'https://mmbiz.qpic.cn/mmbiz_png/example/640'
+HTML = f'''<h1 id="activity-name">测试文章</h1><a id="js_name">作者甲</a>
+<div id="js_content"><p>第一段<b>加粗</b></p><section><img data-src="{PIC}"><p>第二段</p></section>
+<script>不应保存</script></div><p>页面广告不应保存</p>'''
+
+
+def xhs_html(video=False):
+    note = {'title': '笔记标题', 'desc': '第一段\n第二段', 'type': 'video' if video else 'normal',
+            'user': {'nickname': '作者乙'}, 'imageList': [{'urlDefault': 'http://sns-webpic.xhscdn.com/image1'},
+                {'infoList': [{'url': 'https://sns-webpic.xhscdn.com/image2'}]}]}
+    return '<script>window.__INITIAL_STATE__=' + json.dumps(
+        {'note': {'noteDetailMap': {NOTE_ID: {'note': note}}}}) + ';</script>'
+
+
+@pytest.mark.parametrize('text,source', [
+    ('分享文字 http://xhslink.com/a/Abc123，复制打开', '小红书'),
+    (NOTE + '?xsec_token=test&xsec_source=pc_share', '小红书'),
+    ('文章 ' + WECHAT, '公众号'),
+    ('https://mp.weixin.qq.com/s?__biz=MzA=&mid=123&idx=1&sn=test', '公众号'),
+])
+def test_share_urls_preserve_identity(text, source):
+    platform, url = social.find_url(text)
+    assert platform == source and url.startswith('https://')
+    if '?' in text:
+        assert url.split('?')[1] == text.split('?')[1]
+
+
+@pytest.mark.parametrize('url', [
+    'https://mp.weixin.qq.com.evil.test/s/abc', 'https://mp.weixin.qq.com@localhost/s/abc',
+    'https://mp.weixin.qq.com:443/s/abc', 'https://mp.weixin.qq.com/cgi-bin/home',
+    'https://www.xiaohongshu.com/user/profile/' + NOTE_ID, 'https://127.0.0.1/s/abc',
+])
+def test_url_restrictions(url):
+    with pytest.raises(social.SocialError):
+        social.checked_url(url)
+
+
+def test_wechat_preserves_paragraph_image_order():
+    result = social.parse_page('公众号', WECHAT, HTML)
+    assert result['title'] == '测试文章' and result['author'] == '作者甲'
+    assert result['blocks'] == [('text', '第一段加粗'), ('image', PIC), ('text', '第二段')]
+
+
+def test_xhs_reads_only_target_note_and_image_order():
+    result = social.parse_page('小红书', NOTE, xhs_html())
+    assert result['author'] == '作者乙'
+    assert result['blocks'] == [('text', '第一段'), ('text', '第二段'),
+        ('image', 'https://sns-webpic.xhscdn.com/image1'), ('image', 'https://sns-webpic.xhscdn.com/image2')]
+    assert social.parse_page('小红书', NOTE, xhs_html(True))['kind'] == '视频'
+    with pytest.raises(social.SocialError):
+        social.parse_page('小红书', NOTE.replace(NOTE_ID, '0' * 24), xhs_html())
+
+
+@pytest.mark.parametrize('source,url,html', [
+    ('公众号', WECHAT, '<h1>请完成验证</h1>'), ('小红书', NOTE, '<html>登录后查看</html>'),
+    ('公众号', WECHAT, '<h1 id="activity-name">标题</h1><div id="js_content"></div>'),
+])
+def test_restricted_or_empty_content_never_becomes_success(source, url, html):
+    with pytest.raises(social.SocialError):
+        social.parse_page(source, url, html)
+
+
+class Response:
+    def __init__(self, body=b'', status=200, **headers):
+        self.body = body
+        self.status_code = status
+        self.headers = {'Content-Type': 'text/html; charset=utf-8', **headers}
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def iter_content(self, size): yield self.body
+
+
+def install_session(monkeypatch, responses):
+    calls = []
+    class Session:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def get(self, url, **kwargs):
+            calls.append(url)
+            assert kwargs['allow_redirects'] is False and kwargs['stream'] is True
+            return responses[len(calls)-1]
+    monkeypatch.setattr(social.requests, 'Session', Session)
+    return calls
+
+
+def test_short_link_resolution_and_no_external_redirect(monkeypatch):
+    calls = install_session(monkeypatch, [Response(status=302, Location=NOTE + '?xsec_token=a'), Response(xhs_html().encode())])
+    assert social.inspect('http://xhslink.com/a/Abc')['title'] == '笔记标题'
+    assert len(calls) == 2 and calls[1].endswith('?xsec_token=a')
+    calls = install_session(monkeypatch, [Response(status=302, Location='http://127.0.0.1/private')])
+    with pytest.raises(social.SocialError): social.inspect(NOTE)
+    assert len(calls) == 1
+
+
+def test_oversize_response(monkeypatch):
+    install_session(monkeypatch, [Response(b'a' * (4 * 1024 * 1024 + 1))])
+    with pytest.raises(social.SocialError, match='过大'): social.inspect(NOTE)
+
+
+def test_publisher_order_long_text_and_partial_write(monkeypatch):
+    article = social.parse_page('公众号', WECHAT, HTML)
+    article['blocks'].append(('text', '长' * 4001))
+    pub = NotionPublisher('fake', 'parent')
+    metadata = []
+    monkeypatch.setattr(pub, 'create_collection_page', lambda *a, **kw: (metadata.append((a, kw)) or ('id', 'https://notion.so/page')))
+    blocks = []
+    monkeypatch.setattr(pub, 'append', lambda _, b: blocks.extend(b))
+    url, warnings = pub.publish_social(article)
+    assert not warnings and url == 'https://notion.so/page'
+    assert metadata[0][0][2:4] == ('公众号', '文章')
+    assert metadata[0][1] == {'author': '作者甲'}
+    image_index = next(i for i, b in enumerate(blocks) if b['type'] == 'image')
+    assert blocks[image_index-1]['paragraph']['rich_text'][0]['text']['content'] == '第一段加粗'
+    assert blocks[image_index+1]['paragraph']['rich_text'][0]['text']['content'] == '第二段'
+    assert ''.join(b['paragraph']['rich_text'][0]['text']['content'] for b in blocks[-3:]) == '长' * 4001
+    monkeypatch.setattr(pub, 'append', lambda *a: (_ for _ in ()).throw(RuntimeError('secret')))
+    assert pub.publish_social(article)[1] and 'secret' not in str(pub.publish_social(article))
+
+
+@pytest.mark.parametrize('url,source,html', [(WECHAT, '公众号', HTML), (NOTE, '小红书', xhs_html())])
+def test_existing_shortcut_and_web_save(monkeypatch, tmp_path, url, source, html):
+    mod = app_for(monkeypatch, str(tmp_path))
+    monkeypatch.setattr(mod.social, 'inspect', lambda _: social.parse_page(source, url, html))
+    calls = []
+    monkeypatch.setattr(mod.NotionPublisher, 'publish_social', lambda self, a: (calls.append(a) or ('https://notion.so/page', [])))
+    monkeypatch.setattr(mod, 'inspect_post', lambda _: pytest.fail('must not route to X'))
+    with patch.object(mod, 'queue_worker', side_effect=idle), TestClient(mod.app) as c:
+        assert c.post('/api/shortcut/save', json={'url': url}).status_code == 401
+        for endpoint in ('/api/shortcut/save', '/api/save'):
+            result = c.post(endpoint, headers=HEADERS, json={'url': url}).json()
+            assert result['status'] == 'complete' and result['notion_url']
+        result = c.post('/api/shortcut/save', headers=HEADERS, json={'url': url, 'video_action': 'download_only'}).json()
+        assert result['status'] == 'failed'
+    assert len(calls) == 2
+
+
+def test_video_choice_bookmark_download_and_cleanup(monkeypatch, tmp_path):
+    mod = app_for(monkeypatch, str(tmp_path))
+    monkeypatch.setattr(mod.social, 'inspect', lambda _: social.parse_page('小红书', NOTE, xhs_html(True)))
+    saved = []
+    monkeypatch.setattr(mod.NotionPublisher, 'publish_social', lambda self, a: (saved.append(a) or ('https://notion.so/page', [])))
+    work = []
+    def download(url, directory, limit):
+        assert url == NOTE
+        work.append(directory)
+        file = directory / 'video.mp4'
+        file.write_bytes(b'video')
+        return file
+    monkeypatch.setattr(mod.xhs_video, 'download', download)
+    with patch.object(mod, 'queue_worker', side_effect=idle), TestClient(mod.app) as c:
+        assert c.post('/api/save', headers=HEADERS, json={'url': NOTE}).json()['status'] == 'needs_choice'
+        assert not saved
+        assert c.post('/api/shortcut/save', headers=HEADERS, json={'url': NOTE}).json()['status'] == 'complete'
+        assert len(saved) == 1 and not work
+        r = c.post('/api/shortcut/save', headers={**HEADERS, 'x-forwarded-proto': 'https'},
+                   json={'url': NOTE, 'video_action': 'download_only'}).json()
+        assert r['status'] == 'download_ready' and r['download_url'].startswith('https://')
+        assert c.get(r['download_url']).content == b'video'
+        assert c.get(r['download_url']).status_code == 404
+        assert not work[0].exists() and len(saved) == 1
+
+
+def test_failures_no_false_success_or_secret_leak(monkeypatch, tmp_path):
+    mod = app_for(monkeypatch, str(tmp_path))
+    monkeypatch.setattr(mod.social, 'inspect', lambda _: social.parse_page('公众号', WECHAT, HTML))
+    with patch.object(mod, 'queue_worker', side_effect=idle), TestClient(mod.app) as c:
+        monkeypatch.setattr(mod.NotionPublisher, 'publish_social', lambda *a: (_ for _ in ()).throw(RuntimeError('secret-token')))
+        r = c.post('/api/shortcut/save', headers=HEADERS, json={'url': WECHAT}).json()
+        assert r['status'] == 'failed' and 'secret-token' not in str(r)
+        monkeypatch.setattr(mod.NotionPublisher, 'publish_social', lambda *a: ('https://notion.so/page', ['正文未完整写入']))
+        r = c.post('/api/shortcut/save', headers=HEADERS, json={'url': WECHAT}).json()
+        assert r['status'] == 'partial'
+        monkeypatch.setattr(mod, 'notion_credentials', lambda: (None, None, 'none'))
+        monkeypatch.setattr(mod.social, 'inspect', lambda _: pytest.fail('no unnecessary parsing'))
+        assert c.post('/api/shortcut/save', headers=HEADERS, json={'url': WECHAT}).json()['status'] == 'setup_required'
+
+
+def test_video_tickets_expire(monkeypatch):
+    now = [100]
+    monkeypatch.setattr(xhs_video.time, 'time', lambda: now[0])
+    ticket = xhs_video.issue_ticket(NOTE)
+    now[0] = 401
+    assert xhs_video.claim_ticket(ticket) is None
+
+
+def test_downloader_limits_and_extractor(monkeypatch, tmp_path):
+    monkeypatch.setattr(xhs_video, 'inspect', lambda _: {'kind': '视频', 'url': NOTE, 'title': '视频', 'video_urls': ['https://sns-video.xhscdn.com/video.mp4']})
+    class YDL:
+        def __init__(self, opts):
+            assert opts['allowed_extractors'] == ['XiaoHongShu']
+            assert opts['noplaylist'] and opts['max_filesize'] == 1024 * 1024
+            self.opts = opts
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def process_ie_result(self, info, download):
+            assert download
+            self.opts['progress_hooks'][0]({'downloaded_bytes': 4})
+            (tmp_path / 'video.mp4').write_bytes(b'file')
+    monkeypatch.setattr(xhs_video.yt_dlp, 'YoutubeDL', YDL)
+    assert xhs_video.download(NOTE, tmp_path, 1).read_bytes() == b'file'
+    (tmp_path / 'second.mp4').write_bytes(b'other')
+    with pytest.raises(social.SocialError): xhs_video.download(NOTE, tmp_path, 1)
+
+
+def test_web_notion_video_upload_and_temp_cleanup(monkeypatch, tmp_path):
+    mod = app_for(monkeypatch, str(tmp_path))
+    monkeypatch.setattr(mod.social, 'inspect', lambda _: social.parse_page('小红书', NOTE, xhs_html(True)))
+    paths = []
+    def download(url, directory, limit):
+        p = directory / 'video.mp4'
+        p.write_bytes(b'video')
+        paths.append(p)
+        return p
+    def publish(self, article, video_path=None):
+        assert video_path.read_bytes() == b'video'
+        return 'https://notion.so/page', []
+    monkeypatch.setattr(mod.xhs_video, 'download', download)
+    monkeypatch.setattr(mod.NotionPublisher, 'publish_social', publish)
+    with patch.object(mod, 'queue_worker', side_effect=idle), TestClient(mod.app) as c:
+        result = c.post('/api/save', headers=HEADERS, json={'url': NOTE, 'destination': 'notion'}).json()
+        assert result['status'] == 'complete'
+    assert paths and not paths[0].exists()
+
+
+def test_notion_video_upload_failure_is_partial(monkeypatch, tmp_path):
+    article = social.parse_page('小红书', NOTE, xhs_html(True))
+    publisher = NotionPublisher('fake', 'parent')
+    monkeypatch.setattr(publisher, 'create_collection_page', lambda *a, **kw: ('id', 'https://notion.so/page'))
+    monkeypatch.setattr(publisher, 'upload', lambda p: None)
+    blocks = []
+    monkeypatch.setattr(publisher, 'append', lambda _, b: blocks.extend(b))
+    url, warnings = publisher.publish_social(article, tmp_path / 'video.mp4')
+    assert url and warnings and not any(b['type'] == 'video' for b in blocks)
+    monkeypatch.setattr(publisher, 'upload', lambda p: 'upload-id')
+    blocks.clear()
+    assert not publisher.publish_social(article, tmp_path / 'video.mp4')[1]
+    assert any(b.get('video', {}).get('file_upload', {}).get('id') == 'upload-id' for b in blocks)
+
+
+def test_failed_download_also_cleans_temp_files(monkeypatch, tmp_path):
+    mod = app_for(monkeypatch, str(tmp_path), notion=False)
+    monkeypatch.setattr(mod.social, 'inspect', lambda _: social.parse_page('小红书', NOTE, xhs_html(True)))
+    dirs = []
+    def download(url, directory, limit):
+        dirs.append(directory)
+        (directory / 'unfinished.part').write_bytes(b'partial')
+        raise social.SocialError('restricted')
+    monkeypatch.setattr(mod.xhs_video, 'download', download)
+    with patch.object(mod, 'queue_worker', side_effect=idle), TestClient(mod.app) as c:
+        result = c.post('/api/shortcut/save', headers=HEADERS,
+                        json={'url': NOTE, 'video_action': 'download_only'}).json()
+        assert result['status'] == 'download_ready'
+        assert c.get(result['download_url']).status_code == 502
+        assert not dirs[0].exists()
+        assert c.get(result['download_url']).status_code == 404
+
+
+def test_x_share_with_secondary_social_link_keeps_original_route():
+    assert social.find_url('https://x.com/user/status/123 ' + WECHAT) is None
+
+
+def test_download_progress_limit(monkeypatch, tmp_path):
+    monkeypatch.setattr(xhs_video, 'inspect', lambda _: {'kind': '视频', 'url': NOTE, 'title': '视频', 'video_urls': ['https://sns-video.xhscdn.com/video.mp4']})
+    class YDL:
+        def __init__(self, opts): self.opts = opts
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def process_ie_result(self, info, download):
+            self.opts['progress_hooks'][0]({'downloaded_bytes': 2 * 1024 * 1024})
+    monkeypatch.setattr(xhs_video.yt_dlp, 'YoutubeDL', YDL)
+    with pytest.raises(social.SocialError, match='大小限制'):
+        xhs_video.download(NOTE, tmp_path, 1)
+
+
+def test_xhs_video_direct_links_are_preserved_and_allowlisted():
+    raw = xhs_html(True).split('=', 1)[1].split(';</script>')[0]
+    state = json.loads(raw)
+    state['note']['noteDetailMap'][NOTE_ID]['note']['video'] = {
+        'media': {'stream': {'h264': [
+            {'masterUrl': 'https://sns-video.xhscdn.com/video.mp4'},
+            {'masterUrl': 'http://127.0.0.1/private'}]}}}
+    result = social.parse_page('小红书', NOTE, '<script>window.__INITIAL_STATE__=' + json.dumps(state) + ';</script>')
+    assert result['video_urls'] == ['https://sns-video.xhscdn.com/video.mp4']
+
+
+@pytest.mark.parametrize('url,location,message', [
+    (NOTE, 'https://www.xiaohongshu.com/login?redirectPath=%2Fdiscovery%2Fitem', '要求登录'),
+    (WECHAT, 'https://mp.weixin.qq.com/mp/wappoc_appmsgcaptcha?poc_token=private', '验证码'),
+])
+def test_real_access_gate_redirects_are_not_invalid_share_links(monkeypatch, url, location, message):
+    calls = install_session(monkeypatch, [Response(status=302, Location=location)])
+    with pytest.raises(social.SocialError, match=message) as error:
+        social.inspect(url)
+    assert len(calls) == 1
+    assert 'private' not in str(error.value)
+    assert '格式无效' not in str(error.value)
+
+
+def test_restricted_platform_shortcut_never_publishes(monkeypatch, tmp_path):
+    mod = app_for(monkeypatch, str(tmp_path))
+    install_session(monkeypatch, [Response(status=302, Location='https://www.xiaohongshu.com/login')])
+    monkeypatch.setattr(mod.NotionPublisher, 'publish_social', lambda *a, **k: pytest.fail('must not publish blocked content'))
+    with patch.object(mod, 'queue_worker', side_effect=idle), TestClient(mod.app) as c:
+        result = c.post('/api/shortcut/save', headers=HEADERS, json={'url': NOTE}).json()
+        assert result['status'] == 'failed' and '要求登录' in result['message']
+        assert 'notion_url' not in result
+
+
+def test_mobile_public_note_schema_and_identity():
+    note = {'noteId': NOTE_ID, 'title': '手机页面', 'desc': '正文', 'user': {'nickname': '作者'},
+            'type': 'video', 'imageList': [{'url': 'https://sns-webpic.xhscdn.com/image'}],
+            'video': {'media': {'stream': {'h264': [{'masterUrl': 'https://sns-video.xhscdn.com/video.mp4'}]}}}}
+    html = '<script>window.__INITIAL_STATE__=' + json.dumps({'noteData': {'data': {'noteData': note}}}) + ';</script>'
+    result = social.parse_page('小红书', NOTE, html)
+    assert result['title'] == '手机页面' and result['kind'] == '视频'
+    assert result['blocks'] == [('text', '正文'), ('image', 'https://sns-webpic.xhscdn.com/image')]
+    assert len(result['video_urls']) == 1
+    with pytest.raises(social.SocialError):
+        social.parse_page('小红书', NOTE.replace(NOTE_ID, '0' * 24), html)

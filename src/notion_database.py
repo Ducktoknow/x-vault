@@ -21,7 +21,7 @@ def fields():
     return {
         "标题": {"type": "title", "title": {}},
         "作者": {"type": "rich_text", "rich_text": {}},
-        "来源": select(["X", "TikTok"]),
+        "来源": select(["X", "TikTok", "小红书", "公众号"]),
         "内容类型": select(["文章", "帖子", "视频"]),
         # Explicit manual user choice. AI must never update this field.
         "阅读状态": select(["待读", "已读", "已实践"]),

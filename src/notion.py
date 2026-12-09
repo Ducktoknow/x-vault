@@ -323,3 +323,40 @@ class NotionPublisher:
         except Exception as exc:
             raise RuntimeError(f"Notion 页面已创建但内容写入失败；页面地址 {page_url}；原因：{exc}") from exc
         return page_url
+
+    def publish_social(self, article, video_path=None):
+        """Save ordered public article blocks without downloading video files."""
+        page_id, page_url = self.create_collection_page(
+            article['title'], article['url'], article['source'], article['kind'],
+            author=article['author'])
+        warnings = list(article['warnings']) + self._schema_warnings
+        blocks = [text_block('heading_1', article['title'][:1800]),
+                  paragraph('作者：' + article['author']),
+                  paragraph(article['source'] + '原文：' + article['url'], article['url'])]
+        if article['kind'] == '视频' and video_path is None:
+            blocks.append(paragraph('视频未下载；可通过原文观看，或使用「下载视频到相册」快捷指令。'))
+        for url in article.get('video_urls', []):
+            blocks.append(paragraph('视频解析直链（可能过期，失效后请使用原文重新解析）', url))
+        if any(kind == 'image' for kind, _ in article['blocks']):
+            blocks.append(paragraph('图片引用平台原图，可能受防盗链或链接有效期限制；请保留原文。'))
+        for kind, value in article['blocks']:
+            if kind == 'image':
+                blocks.append({'object': 'block', 'type': 'image', 'image': {
+                    'type': 'external', 'external': {'url': value}}})
+            else:
+                blocks.extend(paragraph(part) for part in split_text(value))
+        if video_path is not None:
+            try:
+                upload_id = self.upload(video_path)
+                if not upload_id:
+                    raise ValueError('upload limit')
+                blocks.append({'object': 'block', 'type': 'video', 'video': {
+                    'type': 'file_upload', 'file_upload': {'id': upload_id}}})
+            except Exception:
+                warnings.append('视频未上传 Notion，可能超过账户文件上限；可选择下载到本机')
+        blocks.extend(paragraph('⚠️ ' + warning) for warning in warnings)
+        try:
+            self.append(page_id, blocks)
+        except Exception:
+            return page_url, ['页面已创建，但正文未完整写入，请打开页面检查后再重试']
+        return page_url, warnings

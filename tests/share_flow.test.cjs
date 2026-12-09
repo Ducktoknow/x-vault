@@ -10,7 +10,7 @@ const inline = html.match(/<script>([\s\S]*?)<\/script>/);
 assert.ok(inline, 'inline script should exist');
 new vm.Script(inline[1]); // syntax check
 
-async function scenario({href, hasToken = true, isVideo = false}) {
+async function scenario({href, hasToken = true, isVideo = false, result = null}) {
   const elements = new Map(), storage = new Map(), saves = [], historyUpdates = [];
   const element = (id) => {
     if (!elements.has(id)) elements.set(id, {
@@ -41,7 +41,7 @@ async function scenario({href, hasToken = true, isVideo = false}) {
         saves.push(JSON.parse(opts.body));
         return {ok: true, json: async()=> isVideo ?
           ({status:'needs_choice',preview:{author:'example',text_preview:'video',
-            video_count:1,post_count:1}}) : ({status:'queued',new:true})};
+            video_count:1,post_count:1}}) : (result || {status:'queued',new:true})};
       }
       throw new Error('Unexpected fetch: '+url);
     }
@@ -80,5 +80,15 @@ async function scenario({href, hasToken = true, isVideo = false}) {
   t=await scenario({href:'https://vault.onrender.com/?text='+encodeURIComponent('not an x link')});
   assert.equal(t.saves.length,0,'irrelevant shared text must not submit');
 
-  console.log('5 share-flow scenarios passed');
+  for (const url of ['http://xhslink.com/a/Abc123', 'https://mp.weixin.qq.com/s/article']) {
+    t=await scenario({href:'https://vault.onrender.com/?text='+encodeURIComponent('分享 '+url),
+      result:{status:'complete',message:'已收藏到 Notion',notion_url:'https://notion.so/page'}});
+    assert.equal(t.saves[0].url,url);
+    assert.equal(t.elements.get('message').textContent,'已收藏到 Notion');
+  }
+  t=await scenario({href:'https://vault.onrender.com/?url='+encodeURIComponent('https://www.xiaohongshu.com/explore/6411cf99000000001300b6d9'),isVideo:true});
+  assert.equal(t.elements.get('videoChoice').hidden,false);
+  t=await scenario({href:'https://vault.onrender.com/?url='+encodeURIComponent('https://mp.weixin.qq.com/s/article'),result:{status:'partial',message:'正文未完整写入'}});
+  assert.equal(t.elements.get('message').textContent,'正文未完整写入');
+  console.log('9 share-flow scenarios passed');
 })().catch(err=>{console.error(err);process.exitCode=1;});

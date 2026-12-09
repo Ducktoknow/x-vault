@@ -22,6 +22,7 @@ from typing import Literal
 from .archive import archive_post, parse_post_url
 from .video_flow import inspect_post, issue_ticket, claim_ticket
 from .notion import NotionPublisher
+from . import social, xhs_video
 from . import notion_config
 from . import notion_database
 from . import tiktok as tiktok_video
@@ -235,6 +236,11 @@ def shortcut_result(row):
 @app.post("/api/shortcut/save", dependencies=[Depends(require_auth)])
 async def shortcut_save(body: ShortcutInput, request: Request):
     """iOS share sheet: video download is opt-in; legacy Notion stays intact."""
+    try:
+        if social.find_url(body.url):
+            return await asyncio.to_thread(save_social, body.url, body.video_action, request)
+    except social.SocialError as exc:
+        return {"status": "failed", "message": str(exc)}
     if "tiktok.com" in body.url.lower():
         try:
             if body.video_action in ("download", "download_only"):
@@ -309,6 +315,64 @@ async def shortcut_save(body: ShortcutInput, request: Request):
         if time.monotonic() >= deadline:
             return shortcut_result(current)
         await asyncio.sleep(1)
+
+
+def save_social(text, action, request=None):
+    if action not in ('download', 'download_only', 'local', 'web'):
+        token, parent, _ = notion_credentials()
+        if not token or not parent:
+            return {"status": "setup_required", "message": "尚未连接 Notion，请在 X Vault 网页连接 Notion",
+                    "setup_url": "/setup/notion"}
+    article = social.inspect(text)
+    if article['kind'] == '视频' and action == 'web':
+        return {"status": "needs_choice", "url": article['url'], "preview": {
+            "author": article['author'], "text_preview": article['title'],
+            "video_count": 1, "post_count": 1}}
+    if action in ('download', 'download_only', 'local'):
+        if article['kind'] != '视频' or article['source'] != '小红书':
+            return {"status": "failed", "message": "此内容不是小红书视频，请使用「收藏到稍后看」"}
+        ticket = xhs_video.issue_ticket(article['url'])
+        url = str(request.url_for('download_xhs_video', ticket=ticket)) if request else '/api/xhs/download/' + ticket
+        if request and request.headers.get('x-forwarded-proto', '').lower() == 'https' and url.startswith('http://'):
+            url = 'https://' + url[len('http://'):]
+        return {"status": "download_ready", "download_url": url,
+                "message": "视频已识别，正在交给快捷指令下载；文件保存前不算成功"}
+    token, parent, _ = notion_credentials()
+    if not token or not parent:
+        return {"status": "setup_required", "message": "尚未连接 Notion，请在 X Vault 网页连接 Notion",
+                "setup_url": "/setup/notion"}
+    try:
+        publisher = NotionPublisher(token, parent, data_source_id=collection_data_source_id())
+        if action == 'notion_upload' and article['kind'] == '视频':
+            with tempfile.TemporaryDirectory(prefix='transfer-xhs-', dir=TEMP_DIR) as directory:
+                video_path = xhs_video.download(article['url'], Path(directory), MAX_FILE_MB)
+                page_url, warnings = publisher.publish_social(article, video_path=video_path)
+        else:
+            page_url, warnings = publisher.publish_social(article)
+    except Exception:
+        return {"status": "failed", "message": "Notion 收藏未完成，请检查连接与写入权限后重试"}
+    if not page_url:
+        return {"status": "failed", "message": "Notion 未返回收藏页面，未确认保存成功"}
+    return {"status": "partial" if warnings else "complete", "notion_url": page_url,
+            "warnings": warnings, "message": ('部分内容未完整保存：' + '；'.join(warnings) if warnings
+                else '✅ ' + article['source'] + '已收藏到 Notion')}
+
+
+@app.get('/api/xhs/download/{ticket}')
+def download_xhs_video(ticket: str):
+    url = xhs_video.claim_ticket(ticket)
+    if url is None:
+        raise HTTPException(404, detail='下载链接已使用或超过五分钟，请重新解析')
+    cleanup_stale_transfers()
+    work = Path(tempfile.mkdtemp(prefix='transfer-xhs-', dir=TEMP_DIR))
+    try:
+        target = xhs_video.download(url, work, MAX_FILE_MB)
+        return FileResponse(target, filename=target.name, media_type=tiktok_video.content_type(target),
+            headers={'Cache-Control': 'private, no-store'},
+            background=BackgroundTask(shutil.rmtree, work, ignore_errors=True))
+    except Exception as exc:
+        shutil.rmtree(work, ignore_errors=True)
+        raise HTTPException(502, detail='小红书视频下载失败，请稍后重试') from exc
 
 
 async def bookmark_tiktok_video(text: str):
@@ -560,6 +624,14 @@ def one_archive(tweet_id: str):
 
 @app.post("/api/save", dependencies=[Depends(require_auth)])
 def save(body: SaveInput):
+    try:
+        if social.find_url(body.url):
+            result = save_social(body.url, 'notion_upload' if body.destination == 'notion' else body.destination or 'web')
+            if result['status'] in ('failed', 'setup_required'):
+                raise HTTPException(400, detail=result['message'])
+            return result
+    except social.SocialError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
     try:
         tweet_id, url = parse_post_url(body.url)
     except ValueError as exc:
