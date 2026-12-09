@@ -470,5 +470,14 @@ def test_redirect_diagnostics_are_actionable_and_redacted(monkeypatch, location,
     with pytest.raises(social.SocialError) as error:
         social.inspect(NOTE)
     assert reason in str(error.value) and '跳转：' in str(error.value)
-    assert 'secret' not in str(error.value) and 'evil.test' not in str(error.value)
+    assert 'secret' not in str(error.value)
+    assert social.urlsplit(location).hostname in str(error.value)
     assert len(calls) == 1
+
+
+
+def test_unknown_note_hostname_is_visible_without_leaking_credentials():
+    error = social.redirect_failure('https://user:password@alternate.example/discovery/item/abcdef?xsec_token=secret#private', '小红书')
+    message = str(error)
+    assert 'alternate.example/discovery/item/[其他]' in message
+    assert all(value not in message for value in ('password', 'secret', 'private', 'abcdef'))

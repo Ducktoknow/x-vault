@@ -61,7 +61,10 @@ def redirect_failure(destination, source):
              'explore', 'discovery', 'item', 'mp', 'wappoc_appmsgcaptcha', 's'}
     path = '/' + '/'.join(part if part.lower() in known else '[其他]'
                           for part in target.path.strip('/').split('/')[:5])
-    location = (host if host in HOSTS else '[外部域名]') + path
+    # Hostnames are needed to distinguish an official alternate domain from
+    # a third-party redirect. Never expose credentials, query, or fragment.
+    public_host = host if re.fullmatch(r'[a-zA-Z0-9.-]{1,253}', host) else '[未知域名]'
+    location = public_host + path
     if 'captcha' in target.path.lower() or 'login' in target.path.lower():
         reason = '平台要求登录或验证，当前服务器未取得正文'
     elif any(part in target.path.lower().split('/') for part in ('404', 'not-found')):
