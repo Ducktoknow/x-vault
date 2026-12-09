@@ -362,7 +362,14 @@ class NotionPublisher:
                     try:
                         from .social import download_image
                         with tempfile.TemporaryDirectory(prefix='xhs-image-') as directory:
-                            image_path = download_image(value, directory)
+                            try:
+                                image_path = download_image(value, directory)
+                            except Exception:
+                                fallback = article.get('image_fallbacks', {}).get(value)
+                                if not fallback:
+                                    raise
+                                image_path = download_image(fallback, directory)
+                                warnings.append('原图无法读取，已回退预览图片；预览图可能带平台水印')
                             upload_id = self.upload(image_path)
                         if not upload_id:
                             raise ValueError('upload limit')

@@ -4,6 +4,7 @@ import threading
 import time
 from pathlib import Path
 
+import requests
 import yt_dlp
 from yt_dlp.utils import DownloadError
 from .social import checked_url, inspect, SocialError
@@ -38,7 +39,7 @@ def claim_ticket(token):
 def download(url, directory, max_file_mb):
     _, url = checked_url(url, '小红书')
     article = inspect(url)
-    if article['kind'] != '视频' or not article.get('video_urls'):
+    if article['kind'] != '视频' or not (article.get('video_urls') or article.get('original_video_url')):
         raise SocialError('未获得可下载的小红书视频地址，请稍后重试')
     limit = max(1, min(int(max_file_mb), 150)) * 1024 * 1024
     if not _SLOTS.acquire(blocking=False):
@@ -49,6 +50,19 @@ def download(url, directory, max_file_mb):
             raise SocialError('视频超过下载大小限制（最高 150 MB）')
 
     try:
+        original = article.get('original_video_url')
+        if original:
+            # Use only the known platform origin, never a caller-supplied URL.
+            from .social import image_url
+            if not image_url(original):
+                raise SocialError('原视频地址不受支持')
+            try:
+                with requests.head(original, timeout=10, allow_redirects=False) as response:
+                    length = response.headers.get('Content-Length', '')
+                    if length.isdigit() and int(length) > limit:
+                        raise SocialError(f'平台原视频约 {int(length)/1024/1024:.0f} MiB，超过当前 {limit//1024//1024} MiB 下载上限；未改用可能带水印的分享版')
+            except requests.RequestException:
+                pass  # The streamed download still enforces its size limit.
         with yt_dlp.YoutubeDL({
             'quiet': True, 'no_warnings': True, 'noplaylist': True,
             'allowed_extractors': ['XiaoHongShu'], 'socket_timeout': 15,
@@ -63,7 +77,7 @@ def download(url, directory, max_file_mb):
                 'id': article['url'].split('?')[0].rstrip('/').split('/')[-1],
                 'title': article['title'],
                 'formats': [{'format_id': str(i), 'url': value, 'ext': 'mp4'}
-                            for i, value in enumerate(article['video_urls'])],
+                            for i, value in enumerate([original] if original else article['video_urls'])],
             }, download=True)
         files = [p for p in Path(directory).iterdir()
                  if p.is_file() and not p.is_symlink() and p.suffix in ('.mp4', '.webm', '.mov')]

@@ -329,6 +329,8 @@ def parse_page(source, url, html):
     warnings = []
     video_urls = []
     original_html = None
+    original_video_url = None
+    image_fallbacks = {}
     if source == '公众号':
         parser = WeChatHTML(url)
         parser.feed(html)
@@ -362,6 +364,9 @@ def parse_page(source, url, html):
             kind = '视频' if note.get('type') == 'video' else '帖子'
             blocks = [('text', p.strip()) for p in desc.split('\n') if p.strip()]
             if kind == '视频':
+                original_key = ((note.get('video') or {}).get('consumer') or {}).get('originVideoKey')
+                if isinstance(original_key, str) and re.fullmatch(r'[A-Za-z0-9_/-]+(?:\.mp4)?', original_key) and '..' not in original_key:
+                    original_video_url = image_url('https://sns-video-bd.xhscdn.com/' + original_key)
                 streams = ((note.get('video') or {}).get('media') or {}).get('stream') or {}
                 for variants in streams.values():
                     for variant in variants:
@@ -371,20 +376,26 @@ def parse_page(source, url, html):
             for item in note.get('imageList') or []:
                 candidates = [item.get('urlDefault'), item.get('urlPre'), item.get('url')] + [i.get('url') for i in item.get('infoList', [])]
                 image = next((u for v in candidates if (u := image_url(v))), None)
+                file_id = item.get('fileId')
+                if isinstance(file_id, str) and re.fullmatch(r'[A-Za-z0-9_/-]+', file_id) and '..' not in file_id:
+                    original_image = 'https://ci.xiaohongshu.com/' + file_id + '?imageView2/format/jpg'
+                    if image:
+                        image_fallbacks[original_image] = image
+                    image = original_image
                 if image:
                     blocks.append(('image', image))
                 else:
                     warnings.append('部分图片地址不受支持，未保存；请查看原文')
         except (ValueError, KeyError, TypeError, AttributeError):
             raise SocialError('小红书正文暂不可读取，可能需要登录、验证或内容已删除；未创建空收藏')
-    if source == '小红书' and kind == '视频' and title and not blocks and video_urls:
+    if source == '小红书' and kind == '视频' and title and not blocks and (video_urls or original_video_url):
         blocks = [('text', title)]
     if not title or not blocks:
         raise SocialError('正文暂不可读取，可能需要登录、验证或页面采用动态加载；未创建空收藏')
     if len(blocks) > 500:
         raise SocialError('内容超出单次收藏长度，请分段收藏或保留原文')
     return {'source': source, 'url': url, 'title': title, 'author': author or '未知',
-            'kind': kind, 'blocks': blocks, 'original_html': original_html, 'video_urls': video_urls[:3], 'warnings': list(dict.fromkeys(warnings))}
+            'kind': kind, 'blocks': blocks, 'image_fallbacks': image_fallbacks, 'original_video_url': original_video_url, 'original_html': original_html, 'video_urls': video_urls[:3], 'warnings': list(dict.fromkeys(warnings))}
 
 
 def inspect(text):

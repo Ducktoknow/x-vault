@@ -601,3 +601,21 @@ def test_xhs_collection_title_has_platform_prefix_but_body_keeps_original(monkey
     p.publish_social(a)
     assert titles == ['小红书｜笔记标题']
     assert blocks[0]['heading_1']['rich_text'][0]['text']['content'] == '笔记标题'
+
+
+def test_original_media_identifiers_preferred_without_fabricating_keys():
+    note = {'noteId': NOTE_ID, 'title': '原媒体', 'desc': '说明', 'type': 'video',
+            'imageList': [{'fileId': 'notes_pre_post/image-id', 'url': 'https://sns-webpic.xhscdn.com/preview'}],
+            'video': {'consumer': {'originVideoKey': 'original/video.mp4'}, 'media': {'stream': {'h264': [{'masterUrl': 'https://sns-video.xhscdn.com/share.mp4'}]}}}}
+    html = '<script>window.__INITIAL_STATE__=' + json.dumps({'noteData': {'data': {'noteData': note}}}) + ';</script>'
+    a = social.parse_page('小红书', NOTE, html)
+    assert a['original_video_url'] == 'https://sns-video-bd.xhscdn.com/original/video.mp4'
+    assert a['blocks'][-1] == ('image', 'https://ci.xiaohongshu.com/notes_pre_post/image-id?imageView2/format/jpg')
+    assert a['image_fallbacks'][a['blocks'][-1][1]] == 'https://sns-webpic.xhscdn.com/preview'
+
+
+def test_oversized_original_video_not_silently_replaced_with_share_version(monkeypatch, tmp_path):
+    monkeypatch.setattr(xhs_video, 'inspect', lambda _: {'kind': '视频', 'url': NOTE, 'video_urls': ['https://sns-video.xhscdn.com/share.mp4'], 'original_video_url': 'https://sns-video-bd.xhscdn.com/original.mp4'})
+    monkeypatch.setattr(xhs_video.requests, 'head', lambda *a, **kw: Response(**{'Content-Length': str(400 * 1024 * 1024)}))
+    with pytest.raises(social.SocialError, match='原视频约 400 MiB'):
+        xhs_video.download(NOTE, tmp_path, 100)
