@@ -481,3 +481,37 @@ def test_unknown_note_hostname_is_visible_without_leaking_credentials():
     message = str(error)
     assert 'alternate.example/discovery/item/[其他]' in message
     assert all(value not in message for value in ('password', 'secret', 'private', 'abcdef'))
+
+
+@pytest.mark.parametrize('host', ['www.xiaohongshu.com', 'xiaohongshu.com', 'www.rednote.com', 'rednote.com'])
+def test_xhs_and_rednote_share_same_platform(host):
+    url = 'https://' + host + '/discovery/item/' + NOTE_ID + '?xsec_token=signature'
+    source, checked = social.find_url(url)
+    assert source == '小红书' and checked.endswith('?xsec_token=signature')
+    ticket = xhs_video.issue_ticket(checked)
+    assert xhs_video.claim_ticket(ticket) == checked
+
+
+def test_shortlink_rednote_redirect_keeps_signature_and_parses(monkeypatch):
+    target = 'https://www.rednote.com/discovery/item/' + NOTE_ID + '?xsec_token=signature'
+    calls = install_session(monkeypatch, [Response(status=302, Location=target), Response(xhs_html(True).encode())])
+    result = social.inspect('http://xhslink.com/m/BoE7W9D2Lp')
+    assert result['source'] == '小红书' and result['kind'] == '视频'
+    assert calls[1] == target and result['url'] == target
+
+
+@pytest.mark.parametrize('url', [
+    'https://www.rednote.com.evil.test/discovery/item/' + NOTE_ID,
+    'https://www.rednote.com@evil.test/discovery/item/' + NOTE_ID,
+    'https://creator.rednote.com/discovery/item/' + NOTE_ID,
+    'https://www.rednote.com:444/discovery/item/' + NOTE_ID,
+])
+def test_rednote_alias_does_not_relax_host_validation(url):
+    with pytest.raises(social.SocialError): social.checked_url(url)
+
+
+def test_localized_rednote_note_and_login(monkeypatch):
+    url = 'https://www.rednote.com/en/discovery/item/' + NOTE_ID
+    assert social.find_url(url)[1] == url
+    install_session(monkeypatch, [Response(status=302, Location='https://www.rednote.com/en/login')])
+    with pytest.raises(social.SocialError, match='登录'): social.inspect(url)

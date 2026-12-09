@@ -9,7 +9,8 @@ from urllib.parse import urlsplit, urljoin
 import requests
 from yt_dlp.utils import js_to_json
 
-HOSTS = {'www.xiaohongshu.com': '小红书', 'xiaohongshu.com': '小红书',
+XHS_PAGE_HOSTS = {'www.xiaohongshu.com', 'xiaohongshu.com', 'www.rednote.com', 'rednote.com'}
+HOSTS = {'www.rednote.com': '小红书', 'rednote.com': '小红书', 'www.xiaohongshu.com': '小红书', 'xiaohongshu.com': '小红书',
          'xhslink.com': '小红书', 'www.xhslink.com': '小红书', 'mp.weixin.qq.com': '公众号'}
 LINKS = re.compile(r'https?://[^\s<>"\'“”，。！？；（）【】]+', re.I)
 
@@ -31,7 +32,8 @@ def checked_url(url, platform=None):
         elif p.hostname in ('xhslink.com', 'www.xhslink.com'):
             valid = re.fullmatch(r'/(?:[A-Za-z]/)?[A-Za-z0-9]+/?', p.path)
         else:
-            valid = re.fullmatch(r'/(?:explore|discovery/item)/[a-fA-F0-9]{24}/?', p.path)
+            prefix = r'(?:/(?:en|zh-CN|zh-TW))?' if p.hostname in ('www.rednote.com', 'rednote.com') else ''
+            valid = re.fullmatch(prefix + r'/(?:explore|discovery/item)/[a-fA-F0-9]{24}/?', p.path)
         if not valid:
             raise ValueError()
         # Keep platform signatures and WeChat article identity query parameters.
@@ -91,7 +93,7 @@ def fetch_page(url):
                     target = urlsplit(destination)
                     # Recognize access gates without following them or mistaking
                     # a valid share link for malformed user input.
-                    if target.hostname in ('www.xiaohongshu.com', 'xiaohongshu.com') and target.path == '/login':
+                    if target.hostname in XHS_PAGE_HOSTS and re.fullmatch(r'(?:/(?:en|zh-CN|zh-TW))?/login', target.path):
                         raise SocialError('小红书要求登录后查看，当前服务器无法读取这条笔记；尚未收藏，也未下载视频')
                     if target.hostname == 'mp.weixin.qq.com' and 'captcha' in target.path.lower():
                         raise SocialError('微信要求验证码验证，当前服务器无法读取这篇文章；尚未收藏，请稍后重试')
