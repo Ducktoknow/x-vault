@@ -64,15 +64,16 @@ def test_x_video_bookmark_stores_cdn_direct_links_without_downloading(monkeypatc
 def test_tiktok_bookmark_writes_notion_without_download(monkeypatch):
     with TemporaryDirectory() as d:
         mod=app_for(monkeypatch,d)
+        monkeypatch.setattr(mod.notion_database, 'recover_existing', lambda *a, **kw: {'data_source_id':'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'})
         preview={'id':'1234567890123456789','title':'测试视频','author':'user',
                  'duration':15,'thumbnail':'https://p16.tiktokcdn.com/img.jpeg',
                  'video_urls':['https://v16-webapp.tiktokcdn.com/media.mp4?expire=123']}
         monkeypatch.setattr(mod.tiktok_video,'inspect_tiktok',lambda x:preview)
         monkeypatch.setattr(mod.tiktok_video,'download_tiktok',lambda *a,**kw: (_ for _ in ()).throw(AssertionError('download called')))
         blocks=[]
-        def fake_page(self,title): return 'pid','https://notion.so/bookmark'
+        def fake_page(self,title,*args,**kwargs): return 'pid','https://notion.so/bookmark'
         def fake_append(self,pid,data): blocks.extend(data)
-        monkeypatch.setattr(mod.NotionPublisher,'create_page',fake_page)
+        monkeypatch.setattr(mod.NotionPublisher,'create_collection_page',fake_page)
         monkeypatch.setattr(mod.NotionPublisher,'append',fake_append)
         with patch.object(mod,'queue_worker',side_effect=idle):
             with TestClient(mod.app) as c:

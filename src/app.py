@@ -142,7 +142,7 @@ def process_one(tweet_id):
                         if not notion_url:
                             def send_to_notion(access_token):
                                 return NotionPublisher(access_token, notion_parent,
-                                                       data_source_id=collection_data_source_id()).publish(
+                                                       data_source_id=collection_data_source_id(recover=True)).publish(
                                     archive, Path(storage) / "archives" / tweet_id,
                                     "" if ephemeral else PUBLIC_BASE_URL, row["share_key"],
                                     on_created=remember_created_page, ephemeral=ephemeral,
@@ -407,7 +407,7 @@ async def bookmark_tiktok_video(text: str):
         raise HTTPException(502, detail=str(exc)) from exc
     try:
         notion_url = await asyncio.to_thread(NotionPublisher(
-            token, parent, data_source_id=collection_data_source_id()).publish_tiktok, url, preview)
+            token, parent, data_source_id=collection_data_source_id(recover=True)).publish_tiktok, url, preview)
     except Exception as exc:
         return {"status": "failed", "message": "⚠️ TikTok 未能完整收藏到 Notion：" + str(exc)[:250]}
     return {"status": "complete", "message": "✅ TikTok 已收藏到 Notion，视频未下载", "notion_url": notion_url}

@@ -68,6 +68,7 @@ def test_video_requires_explicit_choice_and_local_download_cleans_up(monkeypatch
 def test_notion_video_uses_ephemeral_files_and_retains_text_only(monkeypatch):
     with TemporaryDirectory() as tmp:
         mod = initialize(monkeypatch, tmp, notion=True)
+        monkeypatch.setattr(mod.notion_database, "recover_existing", lambda *a, **kw: {"data_source_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"})
         monkeypatch.setattr(mod, "archive_post", fake_video_archive)
         class FakePublisher:
             def __init__(self, *args, **kwargs):

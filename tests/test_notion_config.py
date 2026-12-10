@@ -178,6 +178,7 @@ def test_web_config_is_used_by_existing_shortcut(monkeypatch):
     """Web setup and existing iOS endpoint use the exact same stored credentials."""
     with TemporaryDirectory() as tmp:
         app = initialize(monkeypatch, tmp)
+        monkeypatch.setattr(app.notion_database, "recover_existing", lambda *a, **kw: {"data_source_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"})
         monkeypatch.setattr(app, "SHORTCUT_WAIT_SECONDS", 0)
         monkeypatch.setattr(app, "inspect_post", lambda tweet_id: {"has_video": True})
         fake_archive = {

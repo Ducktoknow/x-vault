@@ -69,6 +69,7 @@ def test_shortcut_video_full_lifecycle_and_no_false_success(monkeypatch):
         monkeypatch.setenv("NOTION_PARENT_PAGE_ID", "abcdef")
         import src.app as appmod
         importlib.reload(appmod)
+        monkeypatch.setattr(appmod.notion_database, "recover_existing", lambda *a, **kw: {"data_source_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"})
         monkeypatch.setattr(appmod, "inspect_post", lambda id: {"has_video": True})
         monkeypatch.setattr(appmod, "SHORTCUT_WAIT_SECONDS", 0)
         video = {"id": "738291", "text": "Example", "author": {"screen_name": "poster"},
