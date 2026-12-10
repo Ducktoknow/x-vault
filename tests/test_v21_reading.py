@@ -156,9 +156,10 @@ class SchemaAPI:
             if method == "PATCH":
                 if self.view_failure:
                     raise RuntimeError("restricted")
+                self.saved_view = kwargs['json']
                 return {}
-            return {"type": "table", "data_source_id": SOURCE, "name": "待阅读",
-                    "configuration": {"type": "table", "properties": [],
+            return {**getattr(self, 'saved_view', {}), "type": "table", "data_source_id": SOURCE, "name": "待阅读",
+                    "configuration": getattr(self, "saved_view", {}).get("configuration") or {"type": "table", "properties": [],
                                       "wrap_cells": True, "frozen_column_index": 1},
                     "filter": {"property": "阅读状态", "select": {"equals": "待读"}}}
         if path == "/pages":
@@ -266,7 +267,8 @@ def test_view_pagination_and_other_sources_are_preserved():
     payload = next(kwargs["json"] for method, path, kwargs in api.calls if method == "PATCH")
     assert payload["configuration"]["wrap_cells"] is True
     assert payload["configuration"]["frozen_column_index"] == 1
-    assert "filter" not in payload and "sorts" not in payload
+    assert payload["filter"] == {"property": "阅读状态", "select": {"equals": "待读"}}
+    assert payload["sorts"][0]["direction"] == "descending"
 
 
 def test_upgrade_route_auth_binding_and_success(monkeypatch, tmp_path):
@@ -337,7 +339,57 @@ def test_new_database_table_views_use_real_ordered_property_ids():
     created_views = [kwargs["json"] for method, path, kwargs in api.calls
                      if method == "POST" and path == "/views"]
     assert len(created_views) == 3
+    assert all(v["sorts"] == [{"property": "收藏时间", "direction": "descending"}] for v in created_views)
     expected = [api.props[name]["id"] for name in notion_database.fields()]
     assert all([p["property_id"] for p in view["configuration"]["properties"]] == expected
                for view in created_views)
     assert any(method == "PATCH" and path == "/views/view" for method, path, _ in api.calls)
+
+
+def test_existing_schema_repairs_lost_sort_without_schema_changes():
+    api = SchemaAPI()
+    props, changed, warnings = notion_database.ensure_schema(api, SOURCE)
+    assert not changed and not warnings
+    patch = next(k['json'] for m, p, k in api.calls if m == 'PATCH' and p == '/views/view')
+    assert patch['sorts'] == [{'property': props['收藏时间']['id'], 'direction': 'descending'}]
+    assert patch['filter']['property'] == '阅读状态'
+    api.calls.clear()
+    notion_database.ensure_schema(api, SOURCE)
+    assert not any(m == 'PATCH' for m, p, k in api.calls), 'correct view must not be rewritten'
+
+
+def test_sort_primary_repaired_and_secondary_sort_preserved():
+    api = SchemaAPI()
+    api.saved_view = {'sorts': [{'property': api.props['标题']['id'], 'direction': 'ascending'},
+                              {'property': api.props['收藏时间']['id'], 'direction': 'ascending'}]}
+    _, _, warnings = notion_database.ensure_schema(api, SOURCE)
+    assert not warnings
+    sorts = api.saved_view['sorts']
+    assert sorts == [{'property': api.props['收藏时间']['id'], 'direction': 'descending'},
+                     {'property': api.props['标题']['id'], 'direction': 'ascending'}]
+
+
+def test_same_publisher_checks_sort_for_every_new_record():
+    api = SchemaAPI()
+    pub = NotionPublisher('fake', PARENT, data_source_id=SOURCE)
+    pub.call = api.call
+    pub.create_collection_page('第一条', 'https://x.com/i/status/1', 'X', '帖子')
+    api.saved_view.pop('sorts')  # simulate view settings being lost between saves
+    api.calls.clear()
+    pub.create_collection_page('第二条', 'https://x.com/i/status/2', 'X', '帖子')
+    assert api.saved_view['sorts'][0]['direction'] == 'descending'
+    paths = [(m, p) for m, p, k in api.calls]
+    assert paths.index(('PATCH', '/views/view')) < paths.index(('POST', '/pages'))
+
+
+def test_view_sort_write_not_confirmed_returns_warning():
+    api = SchemaAPI()
+    original = api.call
+    def call(method, path, **kwargs):
+        if method == 'PATCH' and path == '/views/view':
+            api.calls.append((method, path, kwargs))
+            return {}  # server did not persist the requested sort
+        return original(method, path, **kwargs)
+    api.call = call
+    _, _, warnings = notion_database.ensure_schema(api, SOURCE)
+    assert any('倒序未确认' in w for w in warnings)

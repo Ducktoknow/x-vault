@@ -70,11 +70,11 @@ def _ensure_schema(notion, source_id):
             raise RuntimeError("Notion 收藏库字段升级未确认成功，请稍后重试")
     warnings = []
     database_id = (source.get("parent") or {}).get("database_id")
-    if changes and database_id:
+    if database_id:
         try:
             warnings = reorder_views(notion, database_id, source_id, props)
         except Exception:
-            warnings.append("收藏库列顺序未更新，可在 Notion 中手动调整")
+            warnings.append("收藏库排序或列顺序未确认，可在 Notion 中手动调整")
     return props, bool(changes), warnings
 
 
@@ -98,7 +98,7 @@ def ordered_columns(props, existing=()):
 
 
 def reorder_views(notion, database_id, source_id, props):
-    """Reorder table columns only, preserving filters, sorts and layout settings."""
+    """Keep collection tables newest first while preserving filters and layout."""
     warnings = []
     params = {"database_id": database_id, "page_size": 100}
     while True:
@@ -110,12 +110,31 @@ def reorder_views(notion, database_id, source_id, props):
                 continue
             config = view.get("configuration") or {"type": "table"}
             columns = ordered_columns(props, config.get("properties") or [])
+            time_id = (props.get("收藏时间") or {}).get("id") or "收藏时间"
+            time_fields = {"收藏时间", time_id}
+            current_sorts = view.get("sorts") or []
+            sorts = [{"property": time_id, "direction": "descending"}]
+            sorts += [dict(item) for item in current_sorts if item.get("property") not in time_fields]
+            sorted_correctly = bool(current_sorts and current_sorts[0].get("property") in time_fields
+                                    and current_sorts[0].get("direction") == "descending")
+            payload = {}
             if columns and columns != config.get("properties"):
+                payload["configuration"] = dict(config, type="table", properties=columns)
+            if payload or not sorted_correctly:
+                # Send sorts explicitly with layout updates: column maintenance
+                # must never depend on omitted-sort behavior of the view API.
+                payload["sorts"] = sorts
+                if "filter" in view:
+                    payload["filter"] = view["filter"]
                 try:
-                    notion.call("PATCH", f"/views/{ref['id']}", json={
-                        "configuration": dict(config, type="table", properties=columns)})
+                    notion.call("PATCH", f"/views/{ref['id']}", json=payload)
+                    saved = notion.call("GET", f"/views/{ref['id']}")
+                    confirmed = saved.get("sorts") or []
+                    if not (confirmed and confirmed[0].get("property") in time_fields
+                            and confirmed[0].get("direction") == "descending"):
+                        warnings.append("视图「" + str(view.get("name") or ref["id"]) + "」收藏时间倒序未确认，请重试")
                 except Exception:
-                    warnings.append("视图「" + str(view.get("name") or ref["id"]) + "」列顺序未更新，可在 Notion 中手动调整")
+                    warnings.append("视图「" + str(view.get("name") or ref["id"]) + "」排序或列顺序未更新，可在 Notion 中手动调整")
         if not page.get("has_more"):
             return warnings
         cursor = page.get("next_cursor")
@@ -178,6 +197,7 @@ def create(token, parent_page_id, *, publisher_factory=NotionPublisher):
             notion.call("POST", "/views", json={
                 "database_id": dbid, "data_source_id": source_id,
                 "name": name, "type": "table",
+                "sorts": [{"property": "收藏时间", "direction": "descending"}],
                 "filter": {"property": property_name, "select": {"equals": value}},
                 **({"configuration": {"type": "table", "properties": ordered_columns(props)}} if props else {}),
             })

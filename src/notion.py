@@ -40,7 +40,6 @@ class NotionPublisher:
         self.data_source_id = data_source_id
         self.session = session or requests.Session()
         self.max_size = None
-        self._schema_ready = False
         self._schema_warnings = []
 
     def call(self, method, path, **kwargs):
@@ -102,9 +101,7 @@ class NotionPublisher:
         if not self.data_source_id:
             return self.create_page(title)
         from .notion_database import page_properties, ensure_schema
-        if not self._schema_ready:
-            _, _, self._schema_warnings = ensure_schema(self, self.data_source_id)
-            self._schema_ready = True
+        _, _, self._schema_warnings = ensure_schema(self, self.data_source_id)
         page = self.call("POST", "/pages", json={
             "parent": {"type": "data_source_id", "data_source_id": self.data_source_id},
             "properties": page_properties(title, source, content_type, original_url, author),
