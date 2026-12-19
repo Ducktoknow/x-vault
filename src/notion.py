@@ -1,4 +1,5 @@
 """Notion page+media upload, including multipart video within workspace plan limits."""
+import logging
 import math
 import mimetypes
 import tempfile
@@ -40,7 +41,6 @@ class NotionPublisher:
         self.data_source_id = data_source_id
         self.session = session or requests.Session()
         self.max_size = None
-        self._schema_warnings = []
 
     def call(self, method, path, **kwargs):
         hdr = {"Authorization": f"Bearer {self.token}", "Notion-Version": NOTION_VERSION}
@@ -101,7 +101,10 @@ class NotionPublisher:
         if not self.data_source_id:
             return self.create_page(title)
         from .notion_database import page_properties, ensure_schema
-        _, _, self._schema_warnings = ensure_schema(self, self.data_source_id)
+        _, _, view_warnings = ensure_schema(self, self.data_source_id)
+        # View maintenance is separate from page and media delivery.
+        if view_warnings:
+            logging.getLogger(__name__).warning("Notion 视图维护异常，共 %d 项", len(view_warnings))
         page = self.call("POST", "/pages", json={
             "parent": {"type": "data_source_id", "data_source_id": self.data_source_id},
             "properties": page_properties(title, source, content_type, original_url, author),
@@ -186,7 +189,7 @@ class NotionPublisher:
                                                          author=author_label(first))
         if on_created is not None:
             on_created(page_url)
-        warnings = list(self._schema_warnings)
+        warnings = []
         blocks = [text_block("heading_1", title[:1800]),
                   paragraph("作者：" + author_label(first)),
                   paragraph("来源：X · " + ("Thread" if total else item_type)),
@@ -301,7 +304,6 @@ class NotionPublisher:
         blocks = [paragraph("原视频：" + original_url, original_url),
                   paragraph("作者：" + str(preview.get("author") or "未知")),
                   paragraph("视频说明：" + name)]
-        blocks.extend(paragraph("⚠️ " + warning) for warning in self._schema_warnings)
         duration = preview.get("duration")
         if duration is not None:
             blocks.append(paragraph(f"时长：{duration} 秒"))
@@ -326,7 +328,7 @@ class NotionPublisher:
         page_id, page_url = self.create_collection_page(
             article['source'] + '｜' + article['title'], article['url'], article['source'], article['kind'],
             author=article['author'])
-        warnings = list(article['warnings']) + self._schema_warnings
+        warnings = list(article['warnings'])
         blocks = [text_block('heading_1', article['title'][:1800]),
                   paragraph('作者：' + article['author']),
                   paragraph(article['source'] + '原文：' + article['url'], article['url'])]

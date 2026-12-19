@@ -393,3 +393,52 @@ def test_view_sort_write_not_confirmed_returns_warning():
     api.call = call
     _, _, warnings = notion_database.ensure_schema(api, SOURCE)
     assert any('倒序未确认' in w for w in warnings)
+
+
+@pytest.mark.parametrize("rule", [
+    {"property": "a:bc"}, {"property_id": "a:bc"}, {"timestamp": "created_time"},
+    {"property": "收藏时间"},
+])
+def test_equivalent_time_sorts_do_not_trigger_repeated_writes(rule):
+    api = SchemaAPI()
+    api.props["收藏时间"]["id"] = "a%3Abc"
+    columns = notion_database.ordered_columns(api.props)
+    next(c for c in columns if c["property_id"] == "a%3Abc")["property_id"] = "a:bc"
+    api.saved_view = {"configuration": {"type": "table", "properties": columns},
+                      "sorts": [dict(rule, direction="descending")]}
+    for _ in range(2):
+        assert not notion_database.ensure_schema(api, SOURCE)[2]
+    assert not any(m == "PATCH" for m, _, _ in api.calls)
+
+
+def test_duplicate_time_sorts_collapse_once_and_keep_secondary():
+    api = SchemaAPI()
+    api.props["收藏时间"]["id"] = "a%3Abc"
+    secondary = {"property": "标题", "direction": "ascending"}
+    api.saved_view = {"sorts": [{"property": "a:bc", "direction": "descending"}] * 9 + [secondary]}
+    for _ in range(2):
+        assert not notion_database.ensure_schema(api, SOURCE)[2]
+    assert api.saved_view["sorts"] == [{"property": "a%3Abc", "direction": "descending"}, secondary]
+    assert sum(m == "PATCH" for m, _, _ in api.calls) == 1
+
+
+def test_view_failure_logged_without_warning_in_saved_article(caplog):
+    api = SchemaAPI(view_failure=True)
+    pub = NotionPublisher("fake", PARENT, data_source_id=SOURCE)
+    pub.call = api.call
+    blocks = []
+    pub.append = lambda _, items: blocks.extend(items)
+    _, warnings = pub.publish_social({"title": "测试", "source": "公众号", "kind": "文章",
+                                      "author": "作者", "url": "https://mp.weixin.qq.com/s/test",
+                                      "warnings": ["配图缺失"], "blocks": []})
+    assert warnings == ["配图缺失"]
+    assert "视图维护异常" in caplog.text
+    assert not any("视图" in content(b) for b in blocks)
+
+
+def test_unknown_sort_is_not_amplified_on_each_save():
+    api = SchemaAPI()
+    api.saved_view = {"sorts": [{"property": "opaque", "direction": "descending"}]}
+    for _ in range(2):
+        assert "保留原设置" in notion_database.ensure_schema(api, SOURCE)[2][0]
+    assert not any(m == "PATCH" for m, _, _ in api.calls)

@@ -7,6 +7,7 @@ this module never creates resources in the user's workspace.
 import re
 import threading
 import time
+from urllib.parse import unquote
 
 from .notion import NotionPublisher
 
@@ -79,9 +80,14 @@ def _ensure_schema(notion, source_id):
 
 
 
+def _property_key(value):
+    # Schema IDs can be percent-encoded while view IDs are raw.
+    return unquote(value) if isinstance(value, str) else None
+
+
 def ordered_columns(props, existing=()):
     """Use real property IDs; retain custom columns and their display settings."""
-    current = {item["property_id"]: item for item in existing if item.get("property_id")}
+    current = {_property_key(item["property_id"]): item for item in existing if item.get("property_id")}
     names = [name for name in fields() if not name.startswith("AI") and name in props]
     names += [name for name in props if name not in names and name not in
               ("AI关键词", "AI摘要", "关键词", "AI 摘要")]
@@ -90,16 +96,17 @@ def ordered_columns(props, existing=()):
     for name in names:
         prop_id = props[name].get("id")
         if prop_id:
-            result.append(dict(current.get(prop_id) or {"property_id": prop_id, "visible": True}))
+            result.append(dict(current.get(_property_key(prop_id)) or {"property_id": prop_id, "visible": True}))
     # Keep view properties unknown to this source (e.g. special UI columns).
-    result += [dict(item) for item in existing
-               if item.get("property_id") not in {column["property_id"] for column in result}]
+    known = {_property_key(column["property_id"]) for column in result}
+    result += [dict(item) for item in existing if _property_key(item.get("property_id")) not in known]
     return result
 
 
 def reorder_views(notion, database_id, source_id, props):
     """Keep collection tables newest first while preserving filters and layout."""
     warnings = []
+    known_fields = set(props) | {_property_key(prop.get("id")) for prop in props.values() if prop.get("id")}
     params = {"database_id": database_id, "page_size": 100}
     while True:
         page = notion.call("GET", "/views", params=params)
@@ -111,12 +118,30 @@ def reorder_views(notion, database_id, source_id, props):
             config = view.get("configuration") or {"type": "table"}
             columns = ordered_columns(props, config.get("properties") or [])
             time_id = (props.get("收藏时间") or {}).get("id") or "收藏时间"
-            time_fields = {"收藏时间", time_id}
+            time_fields = {"收藏时间", _property_key(time_id)}
+
+            def sort_key(item):
+                return _property_key(item.get("property") or item.get("property_id"))
+
+            def is_time(item):
+                return (item.get("timestamp") == "created_time"
+                        or sort_key(item) in time_fields)
+
+            def newest_first(items):
+                return (bool(items) and is_time(items[0])
+                        and items[0].get("direction") == "descending"
+                        and not any(is_time(item) for item in items[1:]))
+
             current_sorts = view.get("sorts") or []
+            # Never prepend a new rule to an opaque sort on every save.
+            if any(sort_key(item) not in known_fields
+                   and item.get("timestamp") not in ("created_time", "last_edited_time")
+                   for item in current_sorts):
+                warnings.append("视图「" + str(view.get("name") or ref["id"]) + "」排序字段无法识别，保留原设置")
+                continue
             sorts = [{"property": time_id, "direction": "descending"}]
-            sorts += [dict(item) for item in current_sorts if item.get("property") not in time_fields]
-            sorted_correctly = bool(current_sorts and current_sorts[0].get("property") in time_fields
-                                    and current_sorts[0].get("direction") == "descending")
+            sorts += [dict(item) for item in current_sorts if not is_time(item)]
+            sorted_correctly = newest_first(current_sorts)
             payload = {}
             if columns and columns != config.get("properties"):
                 payload["configuration"] = dict(config, type="table", properties=columns)
@@ -130,9 +155,8 @@ def reorder_views(notion, database_id, source_id, props):
                     notion.call("PATCH", f"/views/{ref['id']}", json=payload)
                     saved = notion.call("GET", f"/views/{ref['id']}")
                     confirmed = saved.get("sorts") or []
-                    if not (confirmed and confirmed[0].get("property") in time_fields
-                            and confirmed[0].get("direction") == "descending"):
-                        warnings.append("视图「" + str(view.get("name") or ref["id"]) + "」收藏时间倒序未确认，请重试")
+                    if not newest_first(confirmed):
+                        warnings.append("视图「" + str(view.get("name") or ref["id"]) + "」收藏时间倒序未确认，请检查视图设置")
                 except Exception:
                     warnings.append("视图「" + str(view.get("name") or ref["id"]) + "」排序或列顺序未更新，可在 Notion 中手动调整")
         if not page.get("has_more"):
